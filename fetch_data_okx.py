@@ -821,13 +821,18 @@ def build_compact_output(full):
         if not isinstance(td.get('candles'), list):
             continue
         td['candles'] = td['candles'][-lim['candles'].get(tf, 100):]
-        higher_tf = tf in ('1h', '4h', '1d')
         for c in td['candles']:
             # Fields never populated anywhere -> drop
             c.pop('trades', None)
             c.pop('taker_buy_base', None)
-            # Delta fields never populated for 1h/4h/1d -> drop
-            if higher_tf:
+
+            # 1h keeps only the separately populated delta_ratio.
+            if tf == '1h':
+                c.pop('taker_buy_quote', None)
+                c.pop('delta', None)
+
+            # 4h/1d do not use per-candle delta fields.
+            elif tf in ('4h', '1d'):
                 c.pop('taker_buy_quote', None)
                 c.pop('delta', None)
                 c.pop('delta_ratio', None)
@@ -876,11 +881,84 @@ def build_compact_output(full):
                 v['1h'] = v['1h'][-lim['ls1h']:]
             if isinstance(v.get('15m'), list):
                 v['15m'] = v['15m'][-lim['ls15m']:]
-    # --- Taker volume compact: keep only time and ratio ---
+    # --- Build 1h delta_ratio for the last 3 fully closed candles ---
+    # Reuse the already-fetched 1h taker-volume data; no extra API request.
     taker = d.get('taker_volume', {})
+    tf1h_candles = out['data']['coin']['timeframes'].get('1h', {}).get('candles', [])
+
+    for candle in tf1h_candles:
+        if isinstance(candle, dict):
+            candle.pop('delta_ratio', None)
+
+    try:
+        snapshot_ms = parse_iso(out['metadata']['timestamp'])
+    except (KeyError, TypeError, ValueError):
+        snapshot_ms = None
+
+    if snapshot_ms is not None and isinstance(taker, dict):
+        candle_rows = []
+
+        for candle in tf1h_candles:
+            if not isinstance(candle, dict):
+                continue
+
+            try:
+                candle_ms = parse_iso(candle['time'])
+            except (KeyError, TypeError, ValueError):
+                continue
+
+            if candle_ms + 3_600_000 <= snapshot_ms:
+                candle_rows.append((candle_ms, candle))
+
+        target_candles = sorted(
+            candle_rows, key=lambda item: item[0]
+        )[-3:]
+
+        rows_1h = taker.get('1h')
+        taker_by_time = {}
+
+        if isinstance(rows_1h, list):
+            for row in rows_1h:
+                if not isinstance(row, dict):
+                    continue
+
+                try:
+                    row_ms = parse_iso(row['time'])
+                except (KeyError, TypeError, ValueError):
+                    continue
+
+                taker_by_time[row_ms] = row
+
+        for candle_ms, candle in target_candles:
+            row = taker_by_time.get(candle_ms)
+            delta_ratio = None
+
+            if row is not None:
+                try:
+                    buy = float(row['buy_vol'])
+                    sell = float(row['sell_vol'])
+                    total = buy + sell
+
+                    value = (
+                        (buy - sell) / total
+                        if total > 0 else None
+                    )
+
+                    if value is not None and -1.0 <= value <= 1.0:
+                        delta_ratio = round(value, 4)
+
+                except (
+                    KeyError, TypeError, ValueError, OverflowError
+                ):
+                    delta_ratio = None
+
+            candle['delta_ratio'] = delta_ratio
+
+    # Keep only time and ratio in compact taker-volume records.
     if isinstance(taker, dict):
         for tf in ('1h', '15m'):
             rows = taker.get(tf)
+
             if isinstance(rows, list):
                 for row in rows:
                     if isinstance(row, dict):
