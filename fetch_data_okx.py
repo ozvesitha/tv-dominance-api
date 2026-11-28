@@ -54,8 +54,8 @@ COMPACT_LIMITS = {
     'ls15m': 30,
     'dominance': 50,
     'liquidations': 20,
-    'cvd_10s': 60,
-    'buy_sell_1m': 30
+    'cvd_10s': 5,
+    'buy_sell_1m': 5
 }
 
 # ======================== توابع کمکی ========================
@@ -799,13 +799,11 @@ def fetch_all_data(symbol: str):
                         'taker_volume': {'1h': tk_1h, '15m': tk_15m}
                     },
                     'ticker_24h': {
-                        'price_change': str(float(ticker24h['last']) - float(ticker24h['open24h'])),
+                        'last': float(ticker24h['last']),
                         'price_change_pct': str((float(ticker24h['last']) - float(ticker24h['open24h'])) / float(ticker24h['open24h']) * 100),
                         'high': float(ticker24h['high24h']),
-                        'low': float(ticker24h['low24h']),
-                        'volume': float(ticker24h['vol24h']),
-                        'quote_volume': float(ticker24h['volCcy24h'])
-                    } if ticker24h else None,
+                        'low': float(ticker24h['low24h'])
+                    } if ticker24h else None,                    
                     'premium_index': premium
                 }
             },
@@ -843,6 +841,15 @@ def build_compact_output(full):
             c.pop('quote_volume', None)
 
     ex = out['data']['coin']['extras']
+
+    pdh_data = ex.get('pdh_pdl')
+    if isinstance(pdh_data, dict):
+        for key in ('prev_close', 'current_day_high', 'current_day_low', 'current_day_open'):
+            pdh_data.pop(key, None)
+
+    cvd_data = ex.get('cvd')
+    if isinstance(cvd_data, dict):
+        cvd_data.pop('net_delta', None)
 
     # --- Remove redundant raw whale trade records ---
     for key in ('whale_trades_low', 'whale_trades', 'mega_whale_trades'):
@@ -928,7 +935,6 @@ def build_compact_output(full):
         ex['liquidation_cascades'] = ex['liquidation_cascades'][-lim['liquidations']:]
 
     out['metadata']['compact'] = True
-    out['metadata']['compact_limits'] = lim
     return out
 
 if __name__ == '__main__':
