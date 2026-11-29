@@ -887,14 +887,50 @@ def build_compact_output(full):
     if isinstance(cvd_data, dict):
         cvd_data.pop('net_delta', None)
 
+    # --- Remove cvd_final (identical to total_buy_volume - total_sell_volume) ---
+    if isinstance(cvd_data, dict):
+        cvd_data.pop('cvd_final', None)
+
+    # --- Remove constant/derivable internals from volume profile range ---
+    for vp_key in ('volume_profile_5m', 'volume_profile_15m'):
+        vp = ex.get(vp_key)
+        if isinstance(vp, dict):
+            pr = vp.get('price_range')
+            if isinstance(pr, dict):
+                pr.pop('bins', None)
+                pr.pop('bin_size', None)
+
+    # --- Remove constant ATR period (always 14) ---
+    atr_data = ex.get('atr')
+    if isinstance(atr_data, dict):
+        for tf_atr in atr_data.values():
+            if isinstance(tf_atr, dict):
+                tf_atr.pop('period', None)
+                tf_atr.pop('atr_pct', None)
+
     # --- Remove redundant raw whale trade records ---
     for key in ('whale_trades_low', 'whale_trades', 'mega_whale_trades'):
         summary = ex.get(key)
         if isinstance(summary, dict):
             summary.pop('trades', None)
+            summary.pop('count', None)
+            summary.pop('net_value', None)
 
     # --- Remove unused orderbook placeholder ---
     ex.pop('orderbook', None)
+
+    # --- Remove derivable mid_price and spread from orderbook depth ---
+    ob_depth = ex.get('orderbook_depth_multi')
+    if isinstance(ob_depth, dict):
+        ob_depth.pop('mid_price', None)
+        ob_depth.pop('spread', None)
+       
+        # --- Remove derivable imbalance from each level ---
+        levels_map = ob_depth.get('levels')
+        if isinstance(levels_map, dict):
+            for lvl in levels_map.values():
+                if isinstance(lvl, dict):
+                    lvl.pop('imbalance', None)
 
     # --- Derivatives truncation ---
     d = ex.get('derivatives', {})
@@ -902,6 +938,10 @@ def build_compact_output(full):
     for k, l in [('history_5m', '5m'), ('history_1h', '1h'), ('history_1d', '1d')]:
         if isinstance(oi.get(k), list):
             oi[k] = oi[k][-lim['oi'][l]:]
+    # --- Remove diagnostic-only source from OI current ---
+    oi_current_rec = oi.get('current')
+    if isinstance(oi_current_rec, dict):
+        oi_current_rec.pop('source', None)
     if isinstance(d.get('funding_rate', {}).get('history'), list):
         d['funding_rate']['history'] = d['funding_rate']['history'][-lim['funding']:]
 
