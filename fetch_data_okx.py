@@ -69,6 +69,30 @@ def to_iso(ms: int) -> str:
 def parse_iso(s: str) -> int:
     return int(datetime.fromisoformat(s.replace('Z', '+00:00')).timestamp() * 1000)
 
+def iter_complete_15m_groups(rows):
+    """Group 5m rows by actual 15m boundaries; ignore incomplete buckets."""
+    buckets = {}
+
+    for row in rows:
+        try:
+            ts = parse_iso(row['time'])
+        except (KeyError, TypeError, ValueError):
+            continue
+
+        bucket_ms = (ts // 900_000) * 900_000
+        buckets.setdefault(bucket_ms, {})[ts] = row
+
+    for bucket_ms in sorted(buckets):
+        by_time = buckets[bucket_ms]
+        times = sorted(by_time)
+
+        if (
+            len(times) == 3
+            and times[1] - times[0] == 300_000
+            and times[2] - times[1] == 300_000
+        ):
+            yield bucket_ms, [by_time[t] for t in times]
+
 def safe_fetch(url: str, retries: int = 2):
     for i in range(retries + 1):
         try:
@@ -279,15 +303,20 @@ def _parse_ls_data(raw_data, period):
 
     if period == '15m':
         agg = []
-        for i in range(0, len(res), 3):
-            chunk = res[i:i+3]
-            if len(chunk) == 3:
-                agg.append({
-                    'time': chunk[0]['time'],
-                    'long': sum(c['long'] for c in chunk) / 3,
-                    'short': sum(c['short'] for c in chunk) / 3,
-                    'ratio': sum(c['ratio'] for c in chunk) / 3,
-                })
+
+        for bucket_ms, chunk in iter_complete_15m_groups(res):
+            ratio_avg = sum(c['ratio'] for c in chunk) / 3
+
+            if ratio_avg < 0:
+                continue
+
+            agg.append({
+                'time': to_iso(bucket_ms),
+                'long': ratio_avg / (1 + ratio_avg),
+                'short': 1 / (1 + ratio_avg),
+                'ratio': ratio_avg,
+            })
+
         return agg
     return res
 
@@ -338,16 +367,18 @@ def fetch_okx_taker_volume(symbol: str, period: str, limit: int):
 
     if period == '15m':
         agg = []
-        for i in range(0, len(res), 3):
-            chunk = res[i:i+3]
-            if len(chunk) == 3:
-                b = sum(c['buy_vol'] for c in chunk)
-                s = sum(c['sell_vol'] for c in chunk)
-                agg.append({
-                    'time': chunk[0]['time'],
-                    'buy_vol': b, 'sell_vol': s,
-                    'ratio': b / s if s > 0 else 0
-                })
+
+        for bucket_ms, chunk in iter_complete_15m_groups(res):
+            buy = sum(c['buy_vol'] for c in chunk)
+            sell = sum(c['sell_vol'] for c in chunk)
+
+            agg.append({
+                'time': to_iso(bucket_ms),
+                'buy_vol': buy,
+                'sell_vol': sell,
+                'ratio': buy / sell if sell > 0 else 0
+            })
+
         return agg[-limit:]
     return res[-limit:]
 
