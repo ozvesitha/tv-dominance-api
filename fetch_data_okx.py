@@ -875,8 +875,8 @@ def build_compact_output(full):
     # Remove duplicated funding fields from premium_index
     premium = ex.get('premium_index')
     if isinstance(premium, dict):
-    premium.pop('last_funding_rate', None)
-    premium.pop('next_funding_time', None)
+        premium.pop('last_funding_rate', None)
+        premium.pop('next_funding_time', None)
 
     pdh_data = ex.get('pdh_pdl')
     if isinstance(pdh_data, dict):
