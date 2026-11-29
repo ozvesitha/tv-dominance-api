@@ -136,11 +136,6 @@ def fetch_okx_candles(symbol: str, timeframe: str, custom_limit: int = None):
             'close': float(c[4]),
             'volume': float(c[6]),         # volCcy = حجم به ارز پایه (SOL)
             'quote_volume': float(c[7]),   # volCcyQuote = حجم به ارز کوتی (USDT)
-            'trades': 0,
-            'taker_buy_base': 0,
-            'taker_buy_quote': 0,
-            'delta': 0,
-            'delta_ratio': 0
         })
     return out
 
@@ -952,7 +947,10 @@ def build_compact_output(full):
                 ):
                     delta_ratio = None
 
-            candle['delta_ratio'] = delta_ratio
+            if delta_ratio is not None:
+                candle['delta_ratio'] = delta_ratio
+            else:
+                candle.pop('delta_ratio', None)
 
     # Keep only time and ratio in compact taker-volume records.
     if isinstance(taker, dict):
