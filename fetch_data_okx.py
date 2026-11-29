@@ -907,6 +907,19 @@ def build_compact_output(full):
                 v['1h'] = v['1h'][-lim['ls1h']:]
             if isinstance(v.get('15m'), list):
                 v['15m'] = v['15m'][-lim['ls15m']:]
+
+    # Compact L/S: long and short shares are derived from ratio.
+    for key in ('global_long_short', 'top_trader_long_short'):
+        series = d.get(key)
+        if isinstance(series, dict):
+            for tf in ('1h', '15m'):
+                rows = series.get(tf)
+                if isinstance(rows, list):
+                    for row in rows:
+                        if isinstance(row, dict):
+                            row.pop('long', None)
+                            row.pop('short', None)
+
     # --- Build 1h delta_ratio for the last 3 fully closed candles ---
     # Reuse the already-fetched 1h taker-volume data; no extra API request.
     taker = d.get('taker_volume', {})
