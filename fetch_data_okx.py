@@ -1085,8 +1085,7 @@ def build_compact_output(full):
             candles = tf_data.get('candles')
             if isinstance(candles, list):
                 tf_data['candles'] = candles[-lim['dominance']:]
-                if 'count' in tf_data:
-                    tf_data['count'] = len(tf_data['candles'])
+                tf_data.pop('count', None)
                 # --- USDT.D compact: keep only time and close ---
                 if tf in ('1h', '4h'):
                     for candle in tf_data['candles']:
