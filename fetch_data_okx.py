@@ -1073,7 +1073,7 @@ def fetch_all_data(symbol: str):
 
                 except (TypeError, ValueError, OverflowError):
                     pass
-            })
+            )
 
     except (TypeError, ValueError, OverflowError):
         premium = None
