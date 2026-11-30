@@ -21,6 +21,7 @@ import random
 from datetime import datetime, timezone
 from pathlib import Path
 import requests
+import math
 
 # ======================== تنظیمات ========================
 TIMEFRAMES = ['5m', '15m', '1h', '4h', '1d']
@@ -53,7 +54,7 @@ COMPACT_LIMITS = {
     'ls1h': 60,
     'ls15m': 30,
     'dominance': 50,
-    'liquidations': 20,
+    'large_trade_clusters': 20,
     'cvd_10s': 5,
     'buy_sell_1m': 5
 }
@@ -160,6 +161,7 @@ def fetch_okx_candles(symbol: str, timeframe: str, custom_limit: int = None):
             'close': float(c[4]),
             'volume': float(c[6]),         # volCcy = حجم به ارز پایه (SOL)
             'quote_volume': float(c[7]),   # volCcyQuote = حجم به ارز کوتی (USDT)
+            'is_closed': (str(c[8]) == '1') if len(c) > 8 else None,
         })
     return out
 
@@ -217,7 +219,7 @@ def fetch_okx_orderbook(symbol: str):
     }
 
 # ======================== Open Interest (همگام‌سازی کامل واحد) ========================
-def fetch_okx_open_interest_current(symbol: str, mark_price: float = None):
+def fetch_okx_open_interest_current(symbol: str):
     """
     current OI از همان endpoint rubik گرفته می‌شود تا با history هم‌واحد باشد.
     نتیجه: current.oi_usd == history_5m[-1].oi_usd (تقریباً دقیق) → delta OI معنی‌دار.
@@ -236,8 +238,19 @@ def fetch_okx_open_interest_current(symbol: str, mark_price: float = None):
     if not data or data.get('code') != '0' or not data.get('data'):
         return None
     d = data['data'][0]
-    oi_contracts = float(d['oi'])
-    oi_usd = oi_contracts * mark_price if mark_price else None
+    try:
+        oi_contracts = float(d['oi'])
+        if not math.isfinite(oi_contracts) or oi_contracts < 0:
+            oi_contracts = None
+    except (KeyError, TypeError, ValueError, OverflowError):
+        oi_contracts = None
+
+    try:
+        oi_usd = float(d['oiUsd'])
+        if not math.isfinite(oi_usd) or oi_usd < 0:
+            oi_usd = None
+    except (KeyError, TypeError, ValueError, OverflowError):
+        oi_usd = None
     return {
         'oi_contracts': oi_contracts,
         'oi_usd': oi_usd,
@@ -582,13 +595,49 @@ def compute_orderbook_multi(ob, mid):
     res['ask_walls'] = res['ask_walls'][:20]
     return res
 
+
 def compute_vwap(candles, n):
-    if not candles:
+    if not isinstance(candles, list) or not candles:
         return None
+
+    if not isinstance(n, int) or n <= 0:
+        return None
+
     recent = candles[-n:]
-    spv = sum(((c['high'] + c['low'] + c['close']) / 3) * c['volume'] for c in recent)
-    sv = sum(c['volume'] for c in recent)
-    return spv / sv if sv > 0 else None
+
+    total_quote_volume = 0.0
+    total_base_volume = 0.0
+    valid_count = 0
+
+    for c in recent:
+        try:
+            base_volume = float(c['volume'])
+            quote_volume = float(c['quote_volume'])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return None
+
+        if (
+            not math.isfinite(base_volume)
+            or not math.isfinite(quote_volume)
+            or base_volume < 0
+            or quote_volume < 0
+        ):
+            return None
+
+        if base_volume == 0:
+            if quote_volume != 0:
+                return None
+            continue
+
+        total_base_volume += base_volume
+        total_quote_volume += quote_volume
+        valid_count += 1
+
+    if valid_count == 0 or total_base_volume <= 0:
+        return None
+
+    return total_quote_volume / total_base_volume
+
 
 def compute_atr(candles, period=14):
     if not candles or len(candles) < period + 1:
@@ -605,14 +654,20 @@ def compute_atr(candles, period=14):
             'atr_pct': round(atr / last_close * 100, 4) if last_close > 0 else None,
             'period': period}
 
-def compute_pdh_pdl(candles_1d):
-    if not candles_1d or len(candles_1d) < 2:
+def compute_pdh_pdl(candles_1d, current_candle=None):
+    if not candles_1d:
         return None
-    prev = candles_1d[-2]
-    cur = candles_1d[-1]
-    return {'pdh': prev['high'], 'pdl': prev['low'], 'prev_close': prev['close'],
-            'current_day_high': cur['high'], 'current_day_low': cur['low'],
-            'current_day_open': cur['open']}
+
+    prev = candles_1d[-1]
+
+    return {
+        'pdh': prev['high'],
+        'pdl': prev['low'],
+        'prev_close': prev['close'],
+        'current_day_high': current_candle['high'] if current_candle else None,
+        'current_day_low': current_candle['low'] if current_candle else None,
+        'current_day_open': current_candle['open'] if current_candle else None
+    }
 
 def compute_vp(candles, bins=50, value_area_pct=0.7):
     if not candles:
@@ -656,13 +711,32 @@ def compute_vp(candles, bins=50, value_area_pct=0.7):
     hvn.sort(key=lambda x: -x['volume'])
     lvn.sort(key=lambda x: x['volume'])
 
-    return {'poc': round(poc, 6), 'vah': round(vah, 6), 'val': round(val, 6),
-            'total_volume': total,
-            'price_range': {'min': mn, 'max': mx, 'bins': bins, 'bin_size': bs},
-            'hvn': hvn[:12], 'lvn': lvn[:12]}
+    
+    return {
+        'method': 'uniform_hl_range_estimate',
+        'poc': round(poc, 6),
+        'vah': round(vah, 6),
+        'val': round(val, 6),
+        'total_volume': total,
+        'price_range': {
+            'min': mn,
+            'max': mx,
+            'bins': bins,
+            'bin_size': bs
+        },
+        'hvn': hvn[:12],
+        'lvn': lvn[:12]
+    }
 
-def detect_cascades(trades, min_quote=20000, window_ms=500, min_count=3):
-    """تریدها صعودی هستند؛ window_ms بر حسب میلی‌ثانیه"""
+def detect_large_trade_clusters(
+    trades,
+    min_quote=20000,
+    window_ms=500,
+    min_count=3
+):
+"""Group observed public trades into short same-side large-trade clusters.
+    These are executed-trade clusters, NOT liquidation events.
+    """
     if not trades:
         return []
     out = []
@@ -695,9 +769,26 @@ def fetch_all_data(symbol: str):
 
     log(f"🔄 [1/8] کندل‌ها برای {symbol}...")
     timeframe_data = {}
+    current_day_candle = None
     for tf in TIMEFRAMES:
         try:
-            candles = fetch_okx_candles(symbol, tf)
+            fetched_candles = fetch_okx_candles(symbol, tf)
+
+            if tf == '1d':
+                current_day_candle = next(
+                    (c for c in reversed(fetched_candles)
+                     if c.get('is_closed') is False),
+                    None
+                )
+
+            candles = [
+                c for c in fetched_candles
+                if c.get('is_closed') is True
+            ]
+
+            for candle in fetched_candles:
+                candle.pop('is_closed', None)
+
             timeframe_data[tf] = {'candles': candles}
             if candles:
                 log(f"  {tf}: {len(candles)} کندل | از {candles[0]['time']} تا {candles[-1]['time']}")
@@ -715,10 +806,9 @@ def fetch_all_data(symbol: str):
     orderbook = fetch_okx_orderbook(symbol)
 
     log(f"📡 [4/8] Open Interest...")
-    # قیمت mark فقط برای fallback و premium_index لازم است
+    # قیمت mark برای premium_index لازم است
     mark_price = fetch_okx_mark_price(symbol)
-    mark_px = float(mark_price['markPx']) if mark_price else None
-    oi_current = fetch_okx_open_interest_current(symbol, mark_px)
+    oi_current = fetch_okx_open_interest_current(symbol)
     oi_hist_5m = fetch_okx_open_interest_hist(symbol, '5m', OI_5M_LIMIT)
     oi_hist_1h = fetch_okx_open_interest_hist(symbol, '1h', OI_1H_LIMIT)
     oi_hist_1d = fetch_okx_open_interest_hist(symbol, '1d', OI_1D_LIMIT)
@@ -756,10 +846,13 @@ def fetch_all_data(symbol: str):
     ob_multi = compute_orderbook_multi(orderbook, mid)
     vwap = compute_vwap(timeframe_data['15m']['candles'], 96)
     atr = {tf: compute_atr(timeframe_data[tf]['candles'], 14) for tf in TIMEFRAMES}
-    pdh_pdl = compute_pdh_pdl(timeframe_data['1d']['candles'])
+    pdh_pdl = compute_pdh_pdl(
+    timeframe_data['1d']['candles'],
+    current_day_candle
+    )
     vp5m = compute_vp(timeframe_data['5m']['candles'])
     vp15m = compute_vp(timeframe_data['15m']['candles'])
-    cascades = detect_cascades(all_trades)
+    large_trade_clusters = detect_large_trade_clusters(all_trades)
 
     log(f"🔄 [8/8] USDT.D...")
     dom_data = fetch_dominance('CRYPTOCAP:USDT.D', DOMINANCE_TIMEFRAMES, DOMINANCE_LIMIT)
@@ -807,7 +900,7 @@ def fetch_all_data(symbol: str):
                     'pdh_pdl': pdh_pdl,
                     'volume_profile_5m': vp5m,
                     'volume_profile_15m': vp15m,
-                    'liquidation_cascades': cascades,
+                    'large_trade_clusters': large_trade_clusters,
                     'derivatives': {
                         'open_interest': {
                             'current': oi_current,
@@ -1095,8 +1188,8 @@ def build_compact_output(full):
                             candle.pop('low', None)
                             candle.pop('volume', None)
 
-    if isinstance(ex.get('liquidation_cascades'), list):
-        ex['liquidation_cascades'] = ex['liquidation_cascades'][-lim['liquidations']:]
+    if isinstance(ex.get('large_trade_clusters'), list):
+        ex['large_trade_clusters'] = ex['large_trade_clusters'][-lim['large_trade_clusters']:]
 
     out['metadata']['compact'] = True
     return out
