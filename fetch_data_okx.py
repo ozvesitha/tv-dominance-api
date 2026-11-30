@@ -1137,7 +1137,7 @@ if funding_hist:
                             'history_1h': oi_hist_1h,
                             'history_1d': oi_hist_1d
                         },
-                        ({'funding_rate': funding_data} if funding_data else {}),
+                        'funding_rate': funding_data if funding_data else {},
                         'global_long_short': {'1h': global_ls_1h, '15m': global_ls_15m},
                         'top_trader_long_short': {'1h': top_ls_1h, '15m': top_ls_15m},
                         'taker_volume': {'1h': tk_1h, '15m': tk_15m}
