@@ -734,7 +734,7 @@ def detect_large_trade_clusters(
     window_ms=500,
     min_count=3
 ):
-"""Group observed public trades into short same-side large-trade clusters.
+    """Group observed public trades into short same-side large-trade clusters.
     These are executed-trade clusters, NOT liquidation events.
     """
     if not trades:
