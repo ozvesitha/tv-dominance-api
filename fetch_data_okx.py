@@ -24,9 +24,9 @@ import requests
 import math
 
 # ======================== تنظیمات ========================
-TIMEFRAMES = ['5m', '15m', '1h', '4h', '1d']
-DOMINANCE_TIMEFRAMES = ['1h', '4h']
-CANDLE_LIMITS = {'5m': 100, '15m': 200, '1h': 200, '4h': 100, '1d': 60}
+TIMEFRAMES = ["5m", "15m", "1h", "4h", "1d"]
+DOMINANCE_TIMEFRAMES = ["1h", "4h"]
+CANDLE_LIMITS = {"5m": 100, "15m": 200, "1h": 200, "4h": 100, "1d": 60}
 DOMINANCE_LIMIT = 100
 ORDERBOOK_LIMIT = 400
 OI_5M_LIMIT = 72
@@ -41,34 +41,38 @@ MEGA_WHALE_THRESHOLD = 1000000
 EXCHANGE_TIMEOUT = 25
 DOMINANCE_TIMEOUT = 45
 
-DOMINANCE_API_URL = 'https://tv-dominance-api.onrender.com/api/dominance'
-DOMINANCE_SYMBOLS = ['CRYPTOCAP:USDT.D']
-OKX_BASE = 'https://www.okx.com'
+DOMINANCE_API_URL = "https://tv-dominance-api.onrender.com/api/dominance"
+DOMINANCE_SYMBOLS = ["CRYPTOCAP:USDT.D"]
+OKX_BASE = "https://www.okx.com"
 
-OUTPUT_DIR = Path('data')
+OUTPUT_DIR = Path("data")
 
 COMPACT_LIMITS = {
-    'candles': {'5m': 30, '15m': 200, '1h': 200, '4h': 60, '1d': 50},
-    'oi': {'5m': 30, '1h': 30, '1d': 10},
-    'funding': 3,
-    'ls1h': 60,
-    'ls15m': 30,
-    'dominance': 50,
-    'large_trade_clusters': 20,
-    'cvd_10s': 5,
-    'buy_sell_1m': 5
+    "candles": {"5m": 30, "15m": 200, "1h": 200, "4h": 60, "1d": 50},
+    "oi": {"5m": 30, "1h": 30, "1d": 10},
+    "funding": 3,
+    "ls1h": 60,
+    "ls15m": 30,
+    "dominance": 50,
+    "large_trade_clusters": 20,
+    "cvd_10s": 5,
+    "buy_sell_1m": 5,
 }
+
 
 # ======================== توابع کمکی ========================
 def log(msg: str):
     print(msg, flush=True)
 
+
 def to_iso(ms: int) -> str:
     dt = datetime.fromtimestamp(ms / 1000, tz=timezone.utc)
     return f"{dt.strftime('%Y-%m-%dT%H:%M:%S')}.{ms % 1000:03d}Z"
 
+
 def parse_iso(s: str) -> int:
-    return int(datetime.fromisoformat(s.replace('Z', '+00:00')).timestamp() * 1000)
+    return int(datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp() * 1000)
+
 
 def iter_complete_15m_groups(rows):
     """Group 5m rows by actual 15m boundaries; ignore incomplete buckets."""
@@ -76,7 +80,7 @@ def iter_complete_15m_groups(rows):
 
     for row in rows:
         try:
-            ts = parse_iso(row['time'])
+            ts = parse_iso(row["time"])
         except (KeyError, TypeError, ValueError):
             continue
 
@@ -94,6 +98,7 @@ def iter_complete_15m_groups(rows):
         ):
             yield bucket_ms, [by_time[t] for t in times]
 
+
 def safe_fetch(url: str, retries: int = 2):
     for i in range(retries + 1):
         try:
@@ -109,40 +114,44 @@ def safe_fetch(url: str, retries: int = 2):
             time.sleep(0.4 * (i + 1))
     return None
 
+
 def to_okx_symbol(symbol: str) -> str:
-    base = symbol.replace('USDT', '')
+    base = symbol.replace("USDT", "")
     return f"{base}-USDT-SWAP"
+
 
 def fetch_okx_contract_spec(symbol: str):
     inst_id = to_okx_symbol(symbol)
     url = f"{OKX_BASE}/api/v5/public/instruments?instType=SWAP&instId={inst_id}"
     data = safe_fetch(url)
 
-    if not data or data.get('code') != '0' or not data.get('data'):
+    if not data or data.get("code") != "0" or not data.get("data"):
         return None
 
     try:
-        d = data['data'][0]
-        ct_val = float(d['ctVal'])
-        if not d.get('ctMult'):
+        d = data["data"][0]
+        ct_val = float(d["ctVal"])
+        if not d.get("ctMult"):
             return None
-        ct_mult = float(d['ctMult'])
-        val_ccy = str(d['ctValCcy']).upper()
-        base, quote, _ = inst_id.split('-')
+        ct_mult = float(d["ctMult"])
+        val_ccy = str(d["ctValCcy"]).upper()
+        base, quote, _ = inst_id.split("-")
 
         if (
-            not math.isfinite(ct_val) or ct_val <= 0
-            or not math.isfinite(ct_mult) or ct_mult <= 0
+            not math.isfinite(ct_val)
+            or ct_val <= 0
+            or not math.isfinite(ct_mult)
+            or ct_mult <= 0
             or val_ccy not in (base.upper(), quote.upper())
         ):
             return None
 
         return {
-            'ct_val': ct_val,
-            'ct_mult': ct_mult,
-            'val_ccy': val_ccy,
-            'base': base.upper(),
-            'quote': quote.upper()
+            "ct_val": ct_val,
+            "ct_mult": ct_mult,
+            "val_ccy": val_ccy,
+            "base": base.upper(),
+            "quote": quote.upper(),
         }
 
     except (KeyError, TypeError, ValueError, OverflowError):
@@ -155,18 +164,20 @@ def contracts_to_base_qty(price, contracts, spec):
         contracts = float(contracts)
 
         if (
-            not math.isfinite(price) or price <= 0
-            or not math.isfinite(contracts) or contracts < 0
+            not math.isfinite(price)
+            or price <= 0
+            or not math.isfinite(contracts)
+            or contracts < 0
             or not isinstance(spec, dict)
         ):
             return None
 
-        value = contracts * spec['ct_val'] * spec['ct_mult']
+        value = contracts * spec["ct_val"] * spec["ct_mult"]
 
-        if spec['val_ccy'] == spec['base']:
+        if spec["val_ccy"] == spec["base"]:
             return value
 
-        if spec['val_ccy'] == spec['quote']:
+        if spec["val_ccy"] == spec["quote"]:
             return value / price
 
     except (KeyError, TypeError, ValueError, OverflowError):
@@ -174,39 +185,49 @@ def contracts_to_base_qty(price, contracts, spec):
 
     return None
 
+
 def _rprice(x):
     """Round a price adaptively so low-priced assets keep precision."""
     if x is None or x == 0:
         return x
     ax = abs(x)
-    if ax >= 100:    return round(x, 2)
-    if ax >= 1:      return round(x, 4)
-    if ax >= 0.01:   return round(x, 6)
-    if ax >= 0.0001: return round(x, 8)
+    if ax >= 100:
+        return round(x, 2)
+    if ax >= 1:
+        return round(x, 4)
+    if ax >= 0.01:
+        return round(x, 6)
+    if ax >= 0.0001:
+        return round(x, 8)
     return round(x, 10)
+
 
 # ======================== کندل‌ها ========================
 def fetch_okx_candles(symbol: str, timeframe: str, custom_limit: int = None):
     okx_symbol = to_okx_symbol(symbol)
-    bar_map = {'1m': '1m', '5m': '5m', '15m': '15m', '1h': '1H', '4h': '4H', '1d': '1D'}
+    bar_map = {"1m": "1m", "5m": "5m", "15m": "15m", "1h": "1H", "4h": "4H", "1d": "1D"}
     bar = bar_map[timeframe]
-    limit = custom_limit if custom_limit is not None else CANDLE_LIMITS.get(timeframe, 200)
+    limit = (
+        custom_limit if custom_limit is not None else CANDLE_LIMITS.get(timeframe, 200)
+    )
 
     all_candles = []
-    first_url = f"{OKX_BASE}/api/v5/market/candles?instId={okx_symbol}&bar={bar}&limit=100"
+    first_url = (
+        f"{OKX_BASE}/api/v5/market/candles?instId={okx_symbol}&bar={bar}&limit=100"
+    )
     res = safe_fetch(first_url)
-    if not res or res.get('code') != '0' or not res.get('data'):
+    if not res or res.get("code") != "0" or not res.get("data"):
         return []
 
-    all_candles.extend(res['data'])
+    all_candles.extend(res["data"])
 
-    while len(all_candles) < limit and res.get('data'):
-        oldest_ts = int(res['data'][-1][0])
+    while len(all_candles) < limit and res.get("data"):
+        oldest_ts = int(res["data"][-1][0])
         next_url = f"{OKX_BASE}/api/v5/market/history-candles?instId={okx_symbol}&bar={bar}&limit=100&after={oldest_ts}"
         res = safe_fetch(next_url)
-        if not res or res.get('code') != '0' or not res.get('data'):
+        if not res or res.get("code") != "0" or not res.get("data"):
             break
-        all_candles.extend(res['data'])
+        all_candles.extend(res["data"])
         time.sleep(0.2)
 
     # OKX نزولی برمی‌گرداند → صعودی می‌کنیم (قدیمی‌ترین اول)
@@ -214,17 +235,20 @@ def fetch_okx_candles(symbol: str, timeframe: str, custom_limit: int = None):
 
     out = []
     for c in all_candles:
-        out.append({
-            'time': to_iso(int(c[0])),
-            'open': float(c[1]),
-            'high': float(c[2]),
-            'low': float(c[3]),
-            'close': float(c[4]),
-            'volume': float(c[6]),         # volCcy = حجم به ارز پایه (SOL)
-            'quote_volume': float(c[7]),   # volCcyQuote = حجم به ارز کوتی (USDT)
-            'is_closed': (str(c[8]) == '1') if len(c) > 8 else None,
-        })
+        out.append(
+            {
+                "time": to_iso(int(c[0])),
+                "open": float(c[1]),
+                "high": float(c[2]),
+                "low": float(c[3]),
+                "close": float(c[4]),
+                "volume": float(c[6]),  # volCcy = حجم به ارز پایه (SOL)
+                "quote_volume": float(c[7]),  # volCcyQuote = حجم به ارز کوتی (USDT)
+                "is_closed": (str(c[8]) == "1") if len(c) > 8 else None,
+            }
+        )
     return out
+
 
 # ======================== تریدها ========================
 def fetch_okx_trades(symbol: str, target_limit: int = 50000, contract_spec=None):
@@ -242,22 +266,24 @@ def fetch_okx_trades(symbol: str, target_limit: int = 50000, contract_spec=None)
             url += f"&after={after}"
 
         res = safe_fetch(url)
-        if not res or res.get('code') != '0' or not res.get('data'):
+        if not res or res.get("code") != "0" or not res.get("data"):
             break
 
-        for t in res['data']:
+        for t in res["data"]:
             try:
-                trade_id = t['tradeId']
+                trade_id = t["tradeId"]
                 if trade_id in seen_ids:
                     continue
 
-                price = float(t['px'])
-                contracts = float(t['sz'])
+                price = float(t["px"])
+                contracts = float(t["sz"])
 
                 if (
-                    not math.isfinite(price) or price <= 0
-                    or not math.isfinite(contracts) or contracts <= 0
-                    or t['side'] not in ('buy', 'sell')
+                    not math.isfinite(price)
+                    or price <= 0
+                    or not math.isfinite(contracts)
+                    or contracts <= 0
+                    or t["side"] not in ("buy", "sell")
                 ):
                     continue
 
@@ -270,24 +296,27 @@ def fetch_okx_trades(symbol: str, target_limit: int = 50000, contract_spec=None)
                     continue
 
                 seen_ids.add(trade_id)
-                all_trades.append({
-                    'time': to_iso(int(t['ts'])),
-                    'price': price,
-                    'amount': amount,
-                    'quote': quote,
-                    'side': t['side']
-                })
+                all_trades.append(
+                    {
+                        "time": to_iso(int(t["ts"])),
+                        "price": price,
+                        "amount": amount,
+                        "quote": quote,
+                        "side": t["side"],
+                    }
+                )
 
             except (KeyError, TypeError, ValueError, OverflowError):
                 continue
 
-        after = res['data'][-1]['tradeId']
+        after = res["data"][-1]["tradeId"]
         time.sleep(0.1)
 
-    all_trades.sort(key=lambda x: parse_iso(x['time']))
+    all_trades.sort(key=lambda x: parse_iso(x["time"]))
 
-    whales = [t for t in all_trades if t['quote'] >= WHALE_THRESHOLD_LOW]
+    whales = [t for t in all_trades if t["quote"] >= WHALE_THRESHOLD_LOW]
     return all_trades, whales
+
 
 # ======================== عمق بازار ========================
 def fetch_okx_orderbook(symbol: str, contract_spec=None):
@@ -298,10 +327,10 @@ def fetch_okx_orderbook(symbol: str, contract_spec=None):
     url = f"{OKX_BASE}/api/v5/market/books?instId={okx_symbol}&sz={ORDERBOOK_LIMIT}"
     data = safe_fetch(url)
 
-    if not data or data.get('code') != '0' or not data.get('data'):
+    if not data or data.get("code") != "0" or not data.get("data"):
         return None
 
-    book = data['data'][0]
+    book = data["data"][0]
 
     def convert_levels(rows):
         result = []
@@ -312,8 +341,10 @@ def fetch_okx_orderbook(symbol: str, contract_spec=None):
                 contracts = float(level[1])
 
                 if (
-                    not math.isfinite(price) or price <= 0
-                    or not math.isfinite(contracts) or contracts < 0
+                    not math.isfinite(price)
+                    or price <= 0
+                    or not math.isfinite(contracts)
+                    or contracts < 0
                 ):
                     return None
 
@@ -332,17 +363,15 @@ def fetch_okx_orderbook(symbol: str, contract_spec=None):
 
         return result
 
-    bids = convert_levels(book.get('bids', []))
-    asks = convert_levels(book.get('asks', []))
+    bids = convert_levels(book.get("bids", []))
+    asks = convert_levels(book.get("asks", []))
 
     if not bids or not asks:
         return None
 
-    return {
-        'bids': bids,
-        'asks': asks,
-        'lastUpdateId': book['ts']
-    }
+    return {"bids": bids, "asks": asks, "lastUpdateId": book["ts"]}
+
+
 # ======================== Open Interest (همگام‌سازی کامل واحد) ========================
 def fetch_okx_open_interest_current(symbol: str):
     """
@@ -350,84 +379,89 @@ def fetch_okx_open_interest_current(symbol: str):
     نتیجه: current.oi_usd == history_5m[-1].oi_usd (تقریباً دقیق) → delta OI معنی‌دار.
     fallback (اگر rubik خالی بود): از public endpoint + ضرب در mark_price.
     """
-    hist = fetch_okx_open_interest_hist(symbol, '5m', 1)
+    hist = fetch_okx_open_interest_hist(symbol, "5m", 1)
     if hist:
         return {
-            'oi_usd': hist[-1]['oi_usd'],
-            'time': hist[-1]['time'],
-            'source': 'rubik_5m_last'
+            "oi_usd": hist[-1]["oi_usd"],
+            "time": hist[-1]["time"],
+            "source": "rubik_5m_last",
         }
     okx_symbol = to_okx_symbol(symbol)
     url = f"{OKX_BASE}/api/v5/public/open-interest?instId={okx_symbol}"
     data = safe_fetch(url)
-    if not data or data.get('code') != '0' or not data.get('data'):
+    if not data or data.get("code") != "0" or not data.get("data"):
         return None
-    d = data['data'][0]
+    d = data["data"][0]
     try:
-        oi_contracts = float(d['oi'])
+        oi_contracts = float(d["oi"])
         if not math.isfinite(oi_contracts) or oi_contracts < 0:
             oi_contracts = None
     except (KeyError, TypeError, ValueError, OverflowError):
         oi_contracts = None
 
     try:
-        oi_usd = float(d['oiUsd'])
+        oi_usd = float(d["oiUsd"])
         if not math.isfinite(oi_usd) or oi_usd < 0:
             oi_usd = None
     except (KeyError, TypeError, ValueError, OverflowError):
         oi_usd = None
     return {
-        'oi_contracts': oi_contracts,
-        'oi_usd': oi_usd,
-        'time': to_iso(int(d['ts'])),
-        'source': 'public_fallback'
+        "oi_contracts": oi_contracts,
+        "oi_usd": oi_usd,
+        "time": to_iso(int(d["ts"])),
+        "source": "public_fallback",
     }
+
 
 def fetch_okx_open_interest_hist(symbol: str, period: str, limit: int):
     """
     تاریخچه OI از rubik/stat/contracts/open-interest-volume.
     مقدار oi به USD است (ارزش دلاری).
     """
-    base = symbol.replace('USDT', '')
-    period_map = {'5m': '5m', '1h': '1H', '1d': '1D'}
+    base = symbol.replace("USDT", "")
+    period_map = {"5m": "5m", "1h": "1H", "1d": "1D"}
     p = period_map[period]
     url = f"{OKX_BASE}/api/v5/rubik/stat/contracts/open-interest-volume?ccy={base}&period={p}"
     data = safe_fetch(url)
-    if not data or data.get('code') != '0' or not data.get('data'):
+    if not data or data.get("code") != "0" or not data.get("data"):
         return []
-    raw = data['data'][:limit]
+    raw = data["data"][:limit]
     raw.reverse()  # صعودی
-    return [{
-        'time': to_iso(int(d[0])),
-        'oi_usd': float(d[1])
-    } for d in raw]
+    return [{"time": to_iso(int(d[0])), "oi_usd": float(d[1])} for d in raw]
+
 
 # ======================== Funding ========================
 def fetch_okx_funding_history(symbol: str, limit: int):
     okx_symbol = to_okx_symbol(symbol)
     url = f"{OKX_BASE}/api/v5/public/funding-rate-history?instId={okx_symbol}&limit={limit}"
     data = safe_fetch(url)
-    if not data or data.get('code') != '0' or not data.get('data'):
+    if not data or data.get("code") != "0" or not data.get("data"):
         return []
-    raw = data['data']
+    raw = data["data"]
     raw.reverse()  # صعودی
-    return [{
-        'time': to_iso(int(d['fundingTime'])),
-        'rate': float(d['fundingRate'])
-    } for d in raw]
+    return [
+        {"time": to_iso(int(d["fundingTime"])), "rate": float(d["fundingRate"])}
+        for d in raw
+    ]
+
 
 def fetch_okx_funding_current(symbol: str):
     okx_symbol = to_okx_symbol(symbol)
     url = f"{OKX_BASE}/api/v5/public/funding-rate?instId={okx_symbol}"
     data = safe_fetch(url)
-    if not data or data.get('code') != '0' or not data.get('data'):
+    if not data or data.get("code") != "0" or not data.get("data"):
         return None
-    d = data['data'][0]
+    d = data["data"][0]
     return {
-        'current': float(d['fundingRate']),
-        'next_funding_time': to_iso(int(d['nextFundingTime'])) if d.get('nextFundingTime') else None,
-        'prev_funding_time': to_iso(int(d['prevFundingTime'])) if d.get('prevFundingTime') else None
+        "current": float(d["fundingRate"]),
+        "next_funding_time": (
+            to_iso(int(d["nextFundingTime"])) if d.get("nextFundingTime") else None
+        ),
+        "prev_funding_time": (
+            to_iso(int(d["prevFundingTime"])) if d.get("prevFundingTime") else None
+        ),
     }
+
 
 # ======================== Long/Short (Global + Top Trader جدا) ========================
 def _parse_ls_data(raw_data, period):
@@ -436,92 +470,94 @@ def _parse_ls_data(raw_data, period):
         ratio = float(d[1])
         short = 1 / (1 + ratio) if ratio > 0 else 0
         long_ = ratio / (1 + ratio) if ratio > 0 else 0
-        res.append({'time': to_iso(int(d[0])), 'long': long_, 'short': short, 'ratio': ratio})
+        res.append(
+            {"time": to_iso(int(d[0])), "long": long_, "short": short, "ratio": ratio}
+        )
     res.reverse()  # صعودی
 
-    if period == '15m':
+    if period == "15m":
         agg = []
 
         for bucket_ms, chunk in iter_complete_15m_groups(res):
-            ratio_avg = sum(c['ratio'] for c in chunk) / 3
+            ratio_avg = sum(c["ratio"] for c in chunk) / 3
 
             if ratio_avg < 0:
                 continue
 
-            agg.append({
-                'time': to_iso(bucket_ms),
-                'long': ratio_avg / (1 + ratio_avg),
-                'short': 1 / (1 + ratio_avg),
-                'ratio': ratio_avg,
-            })
+            agg.append(
+                {
+                    "time": to_iso(bucket_ms),
+                    "long": ratio_avg / (1 + ratio_avg),
+                    "short": 1 / (1 + ratio_avg),
+                    "ratio": ratio_avg,
+                }
+            )
 
         return agg
     return res
 
+
 def fetch_okx_global_ls(symbol: str, period: str, limit: int):
-    base = symbol.replace('USDT', '')
-    period_map = {'5m': '5m', '15m': '5m', '1h': '1H'}
+    base = symbol.replace("USDT", "")
+    period_map = {"5m": "5m", "15m": "5m", "1h": "1H"}
     p = period_map[period]
     url = f"{OKX_BASE}/api/v5/rubik/stat/contracts/long-short-account-ratio?ccy={base}&period={p}"
     data = safe_fetch(url)
-    if not data or data.get('code') != '0' or not data.get('data'):
+    if not data or data.get("code") != "0" or not data.get("data"):
         return []
-    res = _parse_ls_data(data['data'], period)
+    res = _parse_ls_data(data["data"], period)
     return res[-limit:] if limit else res
+
 
 def fetch_okx_top_trader_ls(symbol: str, period: str, limit: int):
     okx_symbol = to_okx_symbol(symbol)
-    period_map = {'5m': '5m', '15m': '5m', '1h': '1H'}
+    period_map = {"5m": "5m", "15m": "5m", "1h": "1H"}
     p = period_map[period]
-    url = (f"{OKX_BASE}/api/v5/rubik/stat/contracts/"
-           f"long-short-account-ratio-contract-top-trader?instId={okx_symbol}&period={p}")
+    url = (
+        f"{OKX_BASE}/api/v5/rubik/stat/contracts/"
+        f"long-short-account-ratio-contract-top-trader?instId={okx_symbol}&period={p}"
+    )
     data = safe_fetch(url)
-    if not data or data.get('code') != '0' or not data.get('data'):
+    if not data or data.get("code") != "0" or not data.get("data"):
         return []
-    res = _parse_ls_data(data['data'], period)
+    res = _parse_ls_data(data["data"], period)
     return res[-limit:] if limit else res
+
 
 # ======================== Taker Volume ========================
 def fetch_okx_taker_volume(symbol: str, period: str, limit: int):
-    base = symbol.replace('USDT', '')
-    period_map = {'5m': '5m', '15m': '5m', '1h': '1H'}
+    base = symbol.replace("USDT", "")
+    period_map = {"5m": "5m", "15m": "5m", "1h": "1H"}
     p = period_map[period]
-    url = (f"{OKX_BASE}/api/v5/rubik/stat/taker-volume"
-           f"?ccy={base}&instType=CONTRACTS&period={p}")
+    url = (
+        f"{OKX_BASE}/api/v5/rubik/stat/taker-volume"
+        f"?ccy={base}&instType=CONTRACTS&period={p}"
+    )
     data = safe_fetch(url)
 
-    if not data or data.get('code') != '0' or not data.get('data'):
+    if not data or data.get("code") != "0" or not data.get("data"):
         return []
 
     def make_row(ts, buy, sell):
-        row = {
-            'time': to_iso(ts),
-            'buy_vol': buy,
-            'sell_vol': sell
-        }
+        row = {"time": to_iso(ts), "buy_vol": buy, "sell_vol": sell}
 
         if sell > 0:
             ratio = buy / sell
-            row['ratio'] = ratio if math.isfinite(ratio) else 'INF'
+            row["ratio"] = ratio if math.isfinite(ratio) else "INF"
         elif buy > 0:
-            row['ratio'] = 'INF'
+            row["ratio"] = "INF"
 
         return row
 
     res = []
 
-    for d in data['data']:
+    for d in data["data"]:
         try:
             ts = int(d[0])
             sell = float(d[1])
             buy = float(d[2])
 
-            if (
-                not math.isfinite(buy)
-                or not math.isfinite(sell)
-                or buy < 0
-                or sell < 0
-            ):
+            if not math.isfinite(buy) or not math.isfinite(sell) or buy < 0 or sell < 0:
                 continue
 
             res.append(make_row(ts, buy, sell))
@@ -531,12 +567,12 @@ def fetch_okx_taker_volume(symbol: str, period: str, limit: int):
 
     res.reverse()
 
-    if period == '15m':
+    if period == "15m":
         agg = []
 
         for bucket_ms, chunk in iter_complete_15m_groups(res):
-            buy = sum(c['buy_vol'] for c in chunk)
-            sell = sum(c['sell_vol'] for c in chunk)
+            buy = sum(c["buy_vol"] for c in chunk)
+            sell = sum(c["sell_vol"] for c in chunk)
 
             agg.append(make_row(bucket_ms, buy, sell))
 
@@ -544,21 +580,39 @@ def fetch_okx_taker_volume(symbol: str, period: str, limit: int):
 
     return res[-limit:]
 
+
 # ======================== Ticker / Mark / Index ========================
 def fetch_okx_ticker(symbol: str):
     okx_symbol = to_okx_symbol(symbol)
     data = safe_fetch(f"{OKX_BASE}/api/v5/market/ticker?instId={okx_symbol}")
-    return data['data'][0] if data and data.get('code') == '0' and data.get('data') else None
+    return (
+        data["data"][0]
+        if data and data.get("code") == "0" and data.get("data")
+        else None
+    )
+
 
 def fetch_okx_mark_price(symbol: str):
     okx_symbol = to_okx_symbol(symbol)
     data = safe_fetch(f"{OKX_BASE}/api/v5/public/mark-price?instId={okx_symbol}")
-    return data['data'][0] if data and data.get('code') == '0' and data.get('data') else None
+    return (
+        data["data"][0]
+        if data and data.get("code") == "0" and data.get("data")
+        else None
+    )
+
 
 def fetch_okx_index_price(symbol: str):
     okx_symbol = to_okx_symbol(symbol)
-    data = safe_fetch(f"{OKX_BASE}/api/v5/market/index-tickers?instId={okx_symbol.replace('-SWAP','')}")
-    return data['data'][0] if data and data.get('code') == '0' and data.get('data') else None
+    data = safe_fetch(
+        f"{OKX_BASE}/api/v5/market/index-tickers?instId={okx_symbol.replace('-SWAP','')}"
+    )
+    return (
+        data["data"][0]
+        if data and data.get("code") == "0" and data.get("data")
+        else None
+    )
+
 
 # ======================== Dominance ========================
 def fetch_dominance(symbol: str, timeframes: list, limit: int):
@@ -571,29 +625,31 @@ def fetch_dominance(symbol: str, timeframes: list, limit: int):
     except:
         return None
 
+
 # ======================== محاسبات ========================
 def compute_cvd(trades, cvd_10s=None):
     if not trades:
         return None
     buy = sell = 0.0
     for t in trades:
-        if t['side'] == 'buy':
-            buy += t['quote']
+        if t["side"] == "buy":
+            buy += t["quote"]
         else:
-            sell += t['quote']
+            sell += t["quote"]
     cvd = buy - sell
     cvd_min = cvd_max = cvd
     if cvd_10s:
-        cvd_min = min(b['cvd_cum'] for b in cvd_10s)
-        cvd_max = max(b['cvd_cum'] for b in cvd_10s)
+        cvd_min = min(b["cvd_cum"] for b in cvd_10s)
+        cvd_max = max(b["cvd_cum"] for b in cvd_10s)
     return {
-        'total_buy_volume': buy,
-        'total_sell_volume': sell,
-        'net_delta': cvd,
-        'cvd_final': cvd,
-        'cvd_min': cvd_min,
-        'cvd_max': cvd_max
+        "total_buy_volume": buy,
+        "total_sell_volume": sell,
+        "net_delta": cvd,
+        "cvd_final": cvd,
+        "cvd_min": cvd_min,
+        "cvd_max": cvd_max,
     }
+
 
 def aggregate_cvd_10s(trades, window_ms=10000):
     if not trades:
@@ -601,63 +657,67 @@ def aggregate_cvd_10s(trades, window_ms=10000):
     buckets = {}
     cum = 0.0
     for t in trades:
-        ts = parse_iso(t['time'])
+        ts = parse_iso(t["time"])
         bs = (ts // window_ms) * window_ms
         if bs not in buckets:
-            buckets[bs] = {'buy': 0.0, 'sell': 0.0, 'count': 0}
-        if t['side'] == 'buy':
-            buckets[bs]['buy'] += t['quote']
-            cum += t['quote']
+            buckets[bs] = {"buy": 0.0, "sell": 0.0, "count": 0}
+        if t["side"] == "buy":
+            buckets[bs]["buy"] += t["quote"]
+            cum += t["quote"]
         else:
-            buckets[bs]['sell'] += t['quote']
-            cum -= t['quote']
-        buckets[bs]['count'] += 1
-        buckets[bs]['cvd_cum'] = cum
+            buckets[bs]["sell"] += t["quote"]
+            cum -= t["quote"]
+        buckets[bs]["count"] += 1
+        buckets[bs]["cvd_cum"] = cum
 
     out = []
     for bs in sorted(buckets.keys()):
         b = buckets[bs]
-        out.append({
-            'time': to_iso(bs),
-            'buy': round(b['buy']),
-            'sell': round(b['sell']),
-            'net': round(b['buy'] - b['sell']),
-            'cvd_cum': round(b['cvd_cum']),
-            'count': b['count']
-        })
+        out.append(
+            {
+                "time": to_iso(bs),
+                "buy": round(b["buy"]),
+                "sell": round(b["sell"]),
+                "net": round(b["buy"] - b["sell"]),
+                "cvd_cum": round(b["cvd_cum"]),
+                "count": b["count"],
+            }
+        )
     return out
-
 def aggregate_buy_sell_1m(trades, window_ms=60000):
     if not trades:
         return []
     buckets = {}
     for t in trades:
-        ts = parse_iso(t['time'])
+        ts = parse_iso(t["time"])
         bs = (ts // window_ms) * window_ms
         if bs not in buckets:
-            buckets[bs] = {'buy': 0.0, 'sell': 0.0, 'count': 0}
-        if t['side'] == 'buy':
-            buckets[bs]['buy'] += t['quote']
+            buckets[bs] = {"buy": 0.0, "sell": 0.0, "count": 0}
+        if t["side"] == "buy":
+            buckets[bs]["buy"] += t["quote"]
         else:
-            buckets[bs]['sell'] += t['quote']
-        buckets[bs]['count'] += 1
+            buckets[bs]["sell"] += t["quote"]
+        buckets[bs]["count"] += 1
     out = []
     for bs in sorted(buckets.keys()):
         b = buckets[bs]
-        out.append({
-            'time': to_iso(bs),
-            'buy': round(b['buy']),
-            'sell': round(b['sell']),
-            'net': round(b['buy'] - b['sell']),
-            'count': b['count']
-        })
+        out.append(
+            {
+                "time": to_iso(bs),
+                "buy": round(b["buy"]),
+                "sell": round(b["sell"]),
+                "net": round(b["buy"] - b["sell"]),
+                "count": b["count"],
+            }
+        )
     return out
+
 
 def enrich_candles_with_delta(candles, trades):
     if not candles or not trades or len(candles) < 2:
         return candles
 
-    tf_ms = parse_iso(candles[1]['time']) - parse_iso(candles[0]['time'])
+    tf_ms = parse_iso(candles[1]["time"]) - parse_iso(candles[0]["time"])
     if tf_ms <= 0:
         return candles
 
@@ -665,14 +725,11 @@ def enrich_candles_with_delta(candles, trades):
 
     for t in trades:
         try:
-            ts = parse_iso(t['time'])
-            quote = float(t['quote'])
+            ts = parse_iso(t["time"])
+            quote = float(t["quote"])
 
-            if (
-                math.isfinite(quote) and quote > 0
-                and t['side'] in ('buy', 'sell')
-            ):
-                valid_trades.append((ts, quote, t['side']))
+            if math.isfinite(quote) and quote > 0 and t["side"] in ("buy", "sell"):
+                valid_trades.append((ts, quote, t["side"]))
 
         except (KeyError, TypeError, ValueError, OverflowError):
             continue
@@ -688,16 +745,16 @@ def enrich_candles_with_delta(candles, trades):
     for ts, quote, side in valid_trades:
         bucket = (ts // tf_ms) * tf_ms
         if bucket not in buckets:
-            buckets[bucket] = {'buy': 0.0, 'sell': 0.0}
+            buckets[bucket] = {"buy": 0.0, "sell": 0.0}
 
         buckets[bucket][side] += quote
 
     for c in candles:
-        for key in ('taker_buy_quote', 'delta', 'delta_ratio'):
+        for key in ("taker_buy_quote", "delta", "delta_ratio"):
             c.pop(key, None)
 
         try:
-            start = parse_iso(c['time'])
+            start = parse_iso(c["time"])
             end = start + tf_ms
         except (KeyError, TypeError, ValueError):
             continue
@@ -710,76 +767,109 @@ def enrich_candles_with_delta(candles, trades):
         if not b:
             continue
 
-        buy = b['buy']
-        sell = b['sell']
+        buy = b["buy"]
+        sell = b["sell"]
         total = buy + sell
 
         if total <= 0:
             continue
 
-        c['taker_buy_quote'] = round(buy, 2)
-        c['delta'] = round(buy - sell, 2)
-        c['delta_ratio'] = round((buy - sell) / total, 4)
+        c["taker_buy_quote"] = round(buy, 2)
+        c["delta"] = round(buy - sell, 2)
+        c["delta_ratio"] = round((buy - sell) / total, 4)
 
     return candles
+
 
 def extract_large_trades(trades, threshold=100000, limit=20):
     if not trades:
         return []
-    big = [t for t in trades if t['quote'] >= threshold][-limit:]
-    return [{'time': t['time'], 'price': t['price'], 'quote': round(t['quote']), 'side': t['side']} for t in big]
+    big = [t for t in trades if t["quote"] >= threshold][-limit:]
+    return [
+        {
+            "time": t["time"],
+            "price": t["price"],
+            "quote": round(t["quote"]),
+            "side": t["side"],
+        }
+        for t in big
+    ]
+
 
 def classify_whales(trades, low, mid, mega):
-    lw = [t for t in trades if t['quote'] >= low]
-    mw = [t for t in trades if t['quote'] >= mid]
-    gw = [t for t in trades if t['quote'] >= mega]
+    lw = [t for t in trades if t["quote"] >= low]
+    mw = [t for t in trades if t["quote"] >= mid]
+    gw = [t for t in trades if t["quote"] >= mega]
     return lw, mw, gw
+
 
 def summarize_whales(lst):
     if not lst:
-        return {'count': 0, 'buy_count': 0, 'sell_count': 0, 'buy_value': 0,
-                'sell_value': 0, 'net_value': 0, 'trades': []}
-    bv = sum(t['quote'] for t in lst if t['side'] == 'buy')
-    sv = sum(t['quote'] for t in lst if t['side'] == 'sell')
-    bc = sum(1 for t in lst if t['side'] == 'buy')
-    sc = sum(1 for t in lst if t['side'] == 'sell')
-    return {'count': len(lst), 'buy_count': bc, 'sell_count': sc,
-            'buy_value': bv, 'sell_value': sv, 'net_value': bv - sv,
-            'trades': lst[-50:]}
+        return {
+            "count": 0,
+            "buy_count": 0,
+            "sell_count": 0,
+            "buy_value": 0,
+            "sell_value": 0,
+            "net_value": 0,
+            "trades": [],
+        }
+    bv = sum(t["quote"] for t in lst if t["side"] == "buy")
+    sv = sum(t["quote"] for t in lst if t["side"] == "sell")
+    bc = sum(1 for t in lst if t["side"] == "buy")
+    sc = sum(1 for t in lst if t["side"] == "sell")
+    return {
+        "count": len(lst),
+        "buy_count": bc,
+        "sell_count": sc,
+        "buy_value": bv,
+        "sell_value": sv,
+        "net_value": bv - sv,
+        "trades": lst[-50:],
+    }
+
 
 def compute_orderbook_multi(ob, mid):
-    if not ob or not mid or not ob['bids'] or not ob['asks']:
+    if not ob or not mid or not ob["bids"] or not ob["asks"]:
         return None
     levels = [0.001, 0.005, 0.01, 0.02]
-    res = {'mid_price': mid,
-           'spread': ob['asks'][0][0] - ob['bids'][0][0],
-           'best_bid': ob['bids'][0][0], 'best_ask': ob['asks'][0][0],
-           'best_bid_qty': ob['bids'][0][1], 'best_ask_qty': ob['asks'][0][1],
-           'levels': {}, 'bid_walls': [], 'ask_walls': []}
+    res = {
+        "mid_price": mid,
+        "spread": ob["asks"][0][0] - ob["bids"][0][0],
+        "best_bid": ob["bids"][0][0],
+        "best_ask": ob["asks"][0][0],
+        "best_bid_qty": ob["bids"][0][1],
+        "best_ask_qty": ob["asks"][0][1],
+        "levels": {},
+        "bid_walls": [],
+        "ask_walls": [],
+    }
     for pct in levels:
         up = mid * (1 + pct)
         lo = mid * (1 - pct)
-        bv = sum(p * q for p, q in ob['bids'] if p >= lo)
-        av = sum(p * q for p, q in ob['asks'] if p <= up)
-        bl = sum(1 for p, q in ob['bids'] if p >= lo)
-        al = sum(1 for p, q in ob['asks'] if p <= up)
-        res['levels'][f'pct_{pct}'] = {
-            'bid_value': bv, 'ask_value': av,
-            'imbalance': bv / (bv + av) if (bv + av) > 0 else None,
-            'bid_levels': bl, 'ask_levels': al
+        bv = sum(p * q for p, q in ob["bids"] if p >= lo)
+        av = sum(p * q for p, q in ob["asks"] if p <= up)
+        bl = sum(1 for p, q in ob["bids"] if p >= lo)
+        al = sum(1 for p, q in ob["asks"] if p <= up)
+        res["levels"][f"pct_{pct}"] = {
+            "bid_value": bv,
+            "ask_value": av,
+            "imbalance": bv / (bv + av) if (bv + av) > 0 else None,
+            "bid_levels": bl,
+            "ask_levels": al,
         }
     u1 = mid * 1.01
     l1 = mid * 0.99
-    for p, q in ob['bids']:
+    for p, q in ob["bids"]:
         if p >= l1 and p * q > 500000:
-            res['bid_walls'].append([p, q, p * q])
-    for p, q in ob['asks']:
+            res["bid_walls"].append([p, q, p * q])
+    for p, q in ob["asks"]:
         if p <= u1 and p * q > 500000:
-            res['ask_walls'].append([p, q, p * q])
-    res['bid_walls'].sort(key=lambda x: -x[2])
-    res['ask_walls'].sort(key=lambda x: -x[2])
-    res['bid_walls'] = res['bid_walls'][:20]
-    res['ask_walls'] = res['ask_walls'][:20]
+            res["ask_walls"].append([p, q, p * q])
+    res["bid_walls"].sort(key=lambda x: -x[2])
+    res["ask_walls"].sort(key=lambda x: -x[2])
+    res["bid_walls"] = res["bid_walls"][:20]
+    res["ask_walls"] = res["ask_walls"][:20]
     return res
 
 
@@ -798,8 +888,8 @@ def compute_vwap(candles, n):
 
     for c in recent:
         try:
-            base_volume = float(c['volume'])
-            quote_volume = float(c['quote_volume'])
+            base_volume = float(c["volume"])
+            quote_volume = float(c["quote_volume"])
         except (KeyError, TypeError, ValueError, OverflowError):
             return None
 
@@ -831,15 +921,18 @@ def compute_atr(candles, period=14):
         return None
     trs = []
     for i in range(1, len(candles)):
-        h, l, pc = candles[i]['high'], candles[i]['low'], candles[i - 1]['close']
+        h, l, pc = candles[i]["high"], candles[i]["low"], candles[i - 1]["close"]
         trs.append(max(h - l, abs(h - pc), abs(l - pc)))
     atr = sum(trs[:period]) / period
     for i in range(period, len(trs)):
         atr = (atr * (period - 1) + trs[i]) / period
-    last_close = candles[-1]['close']
-    return {'atr': round(atr, 8),
-            'atr_pct': round(atr / last_close * 100, 4) if last_close > 0 else None,
-            'period': period}
+    last_close = candles[-1]["close"]
+    return {
+        "atr": round(atr, 8),
+        "atr_pct": round(atr / last_close * 100, 4) if last_close > 0 else None,
+        "period": period,
+    }
+
 
 def compute_pdh_pdl(candles_1d, current_candle=None):
     if not candles_1d:
@@ -848,27 +941,28 @@ def compute_pdh_pdl(candles_1d, current_candle=None):
     prev = candles_1d[-1]
 
     return {
-        'pdh': prev['high'],
-        'pdl': prev['low'],
-        'prev_close': prev['close'],
-        'current_day_high': current_candle['high'] if current_candle else None,
-        'current_day_low': current_candle['low'] if current_candle else None,
-        'current_day_open': current_candle['open'] if current_candle else None
+        "pdh": prev["high"],
+        "pdl": prev["low"],
+        "prev_close": prev["close"],
+        "current_day_high": current_candle["high"] if current_candle else None,
+        "current_day_low": current_candle["low"] if current_candle else None,
+        "current_day_open": current_candle["open"] if current_candle else None,
     }
+
 
 def compute_vp(candles, bins=50, value_area_pct=0.7):
     if not candles:
         return None
-    mn = min(c['low'] for c in candles)
-    mx = max(c['high'] for c in candles)
+    mn = min(c["low"] for c in candles)
+    mx = max(c["high"] for c in candles)
     if mn == mx:
         return None
     bs = (mx - mn) / bins
     profile = [0.0] * bins
     for c in candles:
-        lb = max(0, int((c['low'] - mn) / bs))
-        hb = min(bins - 1, int((c['high'] - mn) / bs))
-        vpb = c['volume'] / max(1, hb - lb + 1)
+        lb = max(0, int((c["low"] - mn) / bs))
+        hb = min(bins - 1, int((c["high"] - mn) / bs))
+        vpb = c["volume"] / max(1, hb - lb + 1)
         for i in range(lb, hb + 1):
             profile[i] += vpb
 
@@ -891,36 +985,32 @@ def compute_vp(candles, bins=50, value_area_pct=0.7):
     val = mn + lo * bs
     vah = mn + (hi + 1) * bs
     avg = total / bins
-    hvn = [{'price': round(mn + (i + 0.5) * bs, 6), 'volume': profile[i]}
-           for i in range(bins) if profile[i] > avg * 1.5]
-    lvn = [{'price': round(mn + (i + 0.5) * bs, 6), 'volume': profile[i]}
-           for i in range(bins) if 0 < profile[i] < avg * 0.3]
-    hvn.sort(key=lambda x: -x['volume'])
-    lvn.sort(key=lambda x: x['volume'])
+    hvn = [
+        {"price": round(mn + (i + 0.5) * bs, 6), "volume": profile[i]}
+        for i in range(bins)
+        if profile[i] > avg * 1.5
+    ]
+    lvn = [
+        {"price": round(mn + (i + 0.5) * bs, 6), "volume": profile[i]}
+        for i in range(bins)
+        if 0 < profile[i] < avg * 0.3
+    ]
+    hvn.sort(key=lambda x: -x["volume"])
+    lvn.sort(key=lambda x: x["volume"])
 
-    
     return {
-        'method': 'uniform_hl_range_estimate',
-        'poc': round(poc, 6),
-        'vah': round(vah, 6),
-        'val': round(val, 6),
-        'total_volume': total,
-        'price_range': {
-            'min': mn,
-            'max': mx,
-            'bins': bins,
-            'bin_size': bs
-        },
-        'hvn': hvn[:12],
-        'lvn': lvn[:12]
+        "method": "uniform_hl_range_estimate",
+        "poc": round(poc, 6),
+        "vah": round(vah, 6),
+        "val": round(val, 6),
+        "total_volume": total,
+        "price_range": {"min": mn, "max": mx, "bins": bins, "bin_size": bs},
+        "hvn": hvn[:12],
+        "lvn": lvn[:12],
     }
 
-def detect_large_trade_clusters(
-    trades,
-    min_quote=20000,
-    window_ms=500,
-    min_count=3
-):
+
+def detect_large_trade_clusters(trades, min_quote=20000, window_ms=500, min_count=3):
     """Group observed public trades into short same-side large-trade clusters.
     These are executed-trade clusters, NOT liquidation events.
     """
@@ -929,24 +1019,32 @@ def detect_large_trade_clusters(
     out = []
     cur = None
     for t in trades:
-        if t['quote'] < min_quote:
+        if t["quote"] < min_quote:
             continue
-        ts = parse_iso(t['time'])
-        if cur and cur['side'] == t['side'] and (ts - cur['_lastTs']) < window_ms:
-            cur['total'] += t['quote']
-            cur['count'] += 1
-            cur['_lastTs'] = ts
-            cur['lastPrice'] = t['price']
-            cur['lastTime'] = t['time']
+        ts = parse_iso(t["time"])
+        if cur and cur["side"] == t["side"] and (ts - cur["_lastTs"]) < window_ms:
+            cur["total"] += t["quote"]
+            cur["count"] += 1
+            cur["_lastTs"] = ts
+            cur["lastPrice"] = t["price"]
+            cur["lastTime"] = t["time"]
         else:
-            if cur and cur['count'] >= min_count:
-                out.append({k: v for k, v in cur.items() if not k.startswith('_')})
-            cur = {'startTime': t['time'], 'lastTime': t['time'], 'side': t['side'],
-                   'count': 1, 'total': t['quote'],
-                   'firstPrice': t['price'], 'lastPrice': t['price'], '_lastTs': ts}
-    if cur and cur['count'] >= min_count:
-        out.append({k: v for k, v in cur.items() if not k.startswith('_')})
+            if cur and cur["count"] >= min_count:
+                out.append({k: v for k, v in cur.items() if not k.startswith("_")})
+            cur = {
+                "startTime": t["time"],
+                "lastTime": t["time"],
+                "side": t["side"],
+                "count": 1,
+                "total": t["quote"],
+                "firstPrice": t["price"],
+                "lastPrice": t["price"],
+                "_lastTs": ts,
+            }
+    if cur and cur["count"] >= min_count:
+        out.append({k: v for k, v in cur.items() if not k.startswith("_")})
     return out[-50:]
+
 
 # ======================== Main ========================
 def fetch_all_data(symbol: str):
@@ -961,28 +1059,30 @@ def fetch_all_data(symbol: str):
         try:
             fetched_candles = fetch_okx_candles(symbol, tf)
 
-            if tf == '1d':
+            if tf == "1d":
                 current_day_candle = next(
-                    (c for c in reversed(fetched_candles)
-                     if c.get('is_closed') is False),
-                    None
+                    (
+                        c
+                        for c in reversed(fetched_candles)
+                        if c.get("is_closed") is False
+                    ),
+                    None,
                 )
 
-            candles = [
-                c for c in fetched_candles
-                if c.get('is_closed') is True
-            ]
+            candles = [c for c in fetched_candles if c.get("is_closed") is True]
 
             for candle in fetched_candles:
-                candle.pop('is_closed', None)
+                candle.pop("is_closed", None)
 
-            timeframe_data[tf] = {'candles': candles}
+            timeframe_data[tf] = {"candles": candles}
             if candles:
-                log(f"  {tf}: {len(candles)} کندل | از {candles[0]['time']} تا {candles[-1]['time']}")
+                log(
+                    f"  {tf}: {len(candles)} کندل | از {candles[0]['time']} تا {candles[-1]['time']}"
+                )
             else:
                 log(f"  {tf}: خالی")
         except Exception as e:
-            timeframe_data[tf] = {'candles': [], 'error': str(e)}
+            timeframe_data[tf] = {"candles": [], "error": str(e)}
             log(f"  {tf} خطا: {e}")
 
     log(f"📡 [2/8] مشخصات قرارداد و تریدها...")
@@ -990,9 +1090,7 @@ def fetch_all_data(symbol: str):
     contract_spec = fetch_okx_contract_spec(symbol)
 
     if contract_spec:
-        all_trades, whale_trades = fetch_okx_trades(
-            symbol, 50000, contract_spec
-        )
+        all_trades, whale_trades = fetch_okx_trades(symbol, 50000, contract_spec)
     else:
         all_trades, whale_trades = [], []
         log("⚠️ Contract spec unavailable; trade-derived data unavailable.")
@@ -1006,19 +1104,19 @@ def fetch_all_data(symbol: str):
     # قیمت mark برای premium_index لازم است
     mark_price = fetch_okx_mark_price(symbol)
     oi_current = fetch_okx_open_interest_current(symbol)
-    oi_hist_5m = fetch_okx_open_interest_hist(symbol, '5m', OI_5M_LIMIT)
-    oi_hist_1h = fetch_okx_open_interest_hist(symbol, '1h', OI_1H_LIMIT)
-    oi_hist_1d = fetch_okx_open_interest_hist(symbol, '1d', OI_1D_LIMIT)
+    oi_hist_5m = fetch_okx_open_interest_hist(symbol, "5m", OI_5M_LIMIT)
+    oi_hist_1h = fetch_okx_open_interest_hist(symbol, "1h", OI_1H_LIMIT)
+    oi_hist_1d = fetch_okx_open_interest_hist(symbol, "1d", OI_1D_LIMIT)
 
     log(f"📡 [5/8] Funding / L-S / Taker...")
     funding_hist = fetch_okx_funding_history(symbol, FUNDING_LIMIT)
     funding_cur = fetch_okx_funding_current(symbol)
-    global_ls_1h = fetch_okx_global_ls(symbol, '1h', 60)
-    global_ls_15m = fetch_okx_global_ls(symbol, '15m', 30)
-    top_ls_1h = fetch_okx_top_trader_ls(symbol, '1h', 60)
-    top_ls_15m = fetch_okx_top_trader_ls(symbol, '15m', 30)
-    tk_1h = fetch_okx_taker_volume(symbol, '1h', 60)
-    tk_15m = fetch_okx_taker_volume(symbol, '15m', 30)
+    global_ls_1h = fetch_okx_global_ls(symbol, "1h", 60)
+    global_ls_15m = fetch_okx_global_ls(symbol, "15m", 30)
+    top_ls_1h = fetch_okx_top_trader_ls(symbol, "1h", 60)
+    top_ls_15m = fetch_okx_top_trader_ls(symbol, "15m", 30)
+    tk_1h = fetch_okx_taker_volume(symbol, "1h", 60)
+    tk_15m = fetch_okx_taker_volume(symbol, "15m", 30)
 
     log(f"📡 [6/8] Ticker / Mark / Index...")
     ticker24h = fetch_okx_ticker(symbol)
@@ -1029,47 +1127,55 @@ def fetch_all_data(symbol: str):
     bs1m = aggregate_buy_sell_1m(all_trades)
     cvd = compute_cvd(all_trades, cvd10s)
     large = extract_large_trades(whale_trades, WHALE_THRESHOLD, 20)
-    lw, mw, gw = classify_whales(whale_trades, WHALE_THRESHOLD_LOW, WHALE_THRESHOLD, MEGA_WHALE_THRESHOLD)
+    lw, mw, gw = classify_whales(
+        whale_trades, WHALE_THRESHOLD_LOW, WHALE_THRESHOLD, MEGA_WHALE_THRESHOLD
+    )
 
     # delta برای کندل‌ها از تریدهای واقعی
-    for tf in ['5m', '15m']:
-        timeframe_data[tf]['candles'] = enrich_candles_with_delta(
-            timeframe_data[tf]['candles'], all_trades
+    for tf in ["5m", "15m"]:
+        timeframe_data[tf]["candles"] = enrich_candles_with_delta(
+            timeframe_data[tf]["candles"], all_trades
         )
 
     mid = None
-    if orderbook and orderbook['bids'] and orderbook['asks']:
-        mid = (orderbook['bids'][0][0] + orderbook['asks'][0][0]) / 2
+    if orderbook and orderbook["bids"] and orderbook["asks"]:
+        mid = (orderbook["bids"][0][0] + orderbook["asks"][0][0]) / 2
     ob_multi = compute_orderbook_multi(orderbook, mid)
-    vwap = compute_vwap(timeframe_data['15m']['candles'], 96)
-    atr = {tf: compute_atr(timeframe_data[tf]['candles'], 14) for tf in TIMEFRAMES}
-    pdh_pdl = compute_pdh_pdl(
-    timeframe_data['1d']['candles'],
-    current_day_candle
-    )
-    vp5m = compute_vp(timeframe_data['5m']['candles'])
-    vp15m = compute_vp(timeframe_data['15m']['candles'])
+    vwap = compute_vwap(timeframe_data["15m"]["candles"], 96)
+    atr = {tf: compute_atr(timeframe_data[tf]["candles"], 14) for tf in TIMEFRAMES}
+    pdh_pdl = compute_pdh_pdl(timeframe_data["1d"]["candles"], current_day_candle)
+    vp5m = compute_vp(timeframe_data["5m"]["candles"])
+    vp15m = compute_vp(timeframe_data["15m"]["candles"])
     large_trade_clusters = detect_large_trade_clusters(all_trades)
 
     log(f"🔄 [8/8] USDT.D...")
-    dom_data = fetch_dominance('CRYPTOCAP:USDT.D', DOMINANCE_TIMEFRAMES, DOMINANCE_LIMIT)
-    dominance = {'CRYPTOCAP:USDT.D': dom_data['data'] if dom_data and not dom_data.get('error') else {'error': 'Failed'}}
+    dom_data = fetch_dominance(
+        "CRYPTOCAP:USDT.D", DOMINANCE_TIMEFRAMES, DOMINANCE_LIMIT
+    )
+    dominance = {
+        "CRYPTOCAP:USDT.D": (
+            dom_data["data"]
+            if dom_data and not dom_data.get("error")
+            else {"error": "Failed"}
+        )
+    }
 
     premium = None
 
+
 if isinstance(mark_price, dict):
     try:
-        mark_value = float(mark_price.get('markPx'))
+        mark_value = float(mark_price.get("markPx"))
 
         if math.isfinite(mark_value) and mark_value > 0:
-            premium = {'mark_price': mark_value}
+            premium = {"mark_price": mark_value}
 
             if isinstance(index_price, dict):
                 try:
-                    index_value = float(index_price.get('idxPx'))
+                    index_value = float(index_price.get("idxPx"))
 
                     if math.isfinite(index_value) and index_value > 0:
-                        premium['index_price'] = index_value
+                        premium["index_price"] = index_value
 
                 except (TypeError, ValueError, OverflowError):
                     pass
@@ -1081,223 +1187,244 @@ funding_data = {}
 
 if isinstance(funding_cur, dict):
     try:
-        current_rate = float(funding_cur.get('current'))
+        current_rate = float(funding_cur.get("current"))
 
         if math.isfinite(current_rate):
-            funding_data['current'] = current_rate
+            funding_data["current"] = current_rate
 
     except (TypeError, ValueError, OverflowError):
         pass
 
-    next_time = funding_cur.get('next_funding_time')
+    next_time = funding_cur.get("next_funding_time")
     if next_time:
-        funding_data['next_funding_time'] = next_time
+        funding_data["next_funding_time"] = next_time
 
 if funding_hist:
-    funding_data['history'] = funding_hist
+    funding_data["history"] = funding_hist
 
     output = {
-        'metadata': {
-            'symbol': symbol,
-            'exchange': 'okx_swap',
-            'timestamp': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3] + 'Z',
-            'timeframes': TIMEFRAMES,
-            'dominance_symbols': DOMINANCE_SYMBOLS,
-            'whale_low_threshold_usd': WHALE_THRESHOLD_LOW,
-            'whale_threshold_usd': WHALE_THRESHOLD,
-            'mega_whale_threshold_usd': MEGA_WHALE_THRESHOLD,
-            'version': 'okx_v6_fixed'
+        "metadata": {
+            "symbol": symbol,
+            "exchange": "okx_swap",
+            "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[
+                :-3
+            ]
+            + "Z",
+            "timeframes": TIMEFRAMES,
+            "dominance_symbols": DOMINANCE_SYMBOLS,
+            "whale_low_threshold_usd": WHALE_THRESHOLD_LOW,
+            "whale_threshold_usd": WHALE_THRESHOLD,
+            "mega_whale_threshold_usd": MEGA_WHALE_THRESHOLD,
+            "version": "okx_v6_fixed",
         },
-        'data': {
-            'coin': {
-                'symbol': symbol,
-                'timeframes': timeframe_data,
-                'extras': {
-                    'cvd_10s': cvd10s,
-                    'buy_sell_1m': bs1m,
-                    'large_trades_last': large,
-                    'whale_trades_low': summarize_whales(lw),
-                    'whale_trades': summarize_whales(mw),
-                    'mega_whale_trades': summarize_whales(gw),
-                    'orderbook': {'bids': orderbook['bids'][:ORDERBOOK_LIMIT],
-                                  'asks': orderbook['asks'][:ORDERBOOK_LIMIT],
-                                  'lastUpdateId': orderbook['lastUpdateId']} if orderbook else None,
-                    'orderbook_depth_multi': ob_multi,
-                    'cvd': cvd,
-                    'vwap_24h': vwap,
-                    'atr': atr,
-                    'pdh_pdl': pdh_pdl,
-                    'volume_profile_5m': vp5m,
-                    'volume_profile_15m': vp15m,
-                    'large_trade_clusters': large_trade_clusters,
-                    'derivatives': {
-                        'open_interest': {
-                            'current': oi_current,
-                            'history_5m': oi_hist_5m,
-                            'history_1h': oi_hist_1h,
-                            'history_1d': oi_hist_1d
+        "data": {
+            "coin": {
+                "symbol": symbol,
+                "timeframes": timeframe_data,
+                "extras": {
+                    "cvd_10s": cvd10s,
+                    "buy_sell_1m": bs1m,
+                    "large_trades_last": large,
+                    "whale_trades_low": summarize_whales(lw),
+                    "whale_trades": summarize_whales(mw),
+                    "mega_whale_trades": summarize_whales(gw),
+                    "orderbook": (
+                        {
+                            "bids": orderbook["bids"][:ORDERBOOK_LIMIT],
+                            "asks": orderbook["asks"][:ORDERBOOK_LIMIT],
+                            "lastUpdateId": orderbook["lastUpdateId"],
+                        }
+                        if orderbook
+                        else None
+                    ),
+                    "orderbook_depth_multi": ob_multi,
+                    "cvd": cvd,
+                    "vwap_24h": vwap,
+                    "atr": atr,
+                    "pdh_pdl": pdh_pdl,
+                    "volume_profile_5m": vp5m,
+                    "volume_profile_15m": vp15m,
+                    "large_trade_clusters": large_trade_clusters,
+                    "derivatives": {
+                        "open_interest": {
+                            "current": oi_current,
+                            "history_5m": oi_hist_5m,
+                            "history_1h": oi_hist_1h,
+                            "history_1d": oi_hist_1d,
                         },
-                        'funding_rate': funding_data if funding_data else {},
-                        'global_long_short': {'1h': global_ls_1h, '15m': global_ls_15m},
-                        'top_trader_long_short': {'1h': top_ls_1h, '15m': top_ls_15m},
-                        'taker_volume': {'1h': tk_1h, '15m': tk_15m}
+                        "funding_rate": funding_data if funding_data else {},
+                        "global_long_short": {"1h": global_ls_1h, "15m": global_ls_15m},
+                        "top_trader_long_short": {"1h": top_ls_1h, "15m": top_ls_15m},
+                        "taker_volume": {"1h": tk_1h, "15m": tk_15m},
                     },
-                    'ticker_24h': {
-                        'last': float(ticker24h['last']),
-                        'price_change_pct': str((float(ticker24h['last']) - float(ticker24h['open24h'])) / float(ticker24h['open24h']) * 100),
-                        'high': float(ticker24h['high24h']),
-                        'low': float(ticker24h['low24h'])
-                    } if ticker24h else None,                    
-                    'premium_index': premium
-                }
+                    "ticker_24h": (
+                        {
+                            "last": float(ticker24h["last"]),
+                            "price_change_pct": str(
+                                (float(ticker24h["last"]) - float(ticker24h["open24h"]))
+                                / float(ticker24h["open24h"])
+                                * 100
+                            ),
+                            "high": float(ticker24h["high24h"]),
+                            "low": float(ticker24h["low24h"]),
+                        }
+                        if ticker24h
+                        else None
+                    ),
+                    "premium_index": premium,
+                },
             },
-            'dominance': dominance
-        }
+            "dominance": dominance,
+        },
     }
     return output
-
 def build_compact_output(full):
     out = json.loads(json.dumps(full))
     lim = COMPACT_LIMITS
 
     # --- Candles: truncate, drop always-zero fields, round ---
-    for tf, td in out['data']['coin']['timeframes'].items():
-        if not isinstance(td.get('candles'), list):
+    for tf, td in out["data"]["coin"]["timeframes"].items():
+        if not isinstance(td.get("candles"), list):
             continue
-        td['candles'] = td['candles'][-lim['candles'].get(tf, 100):]
-        for c in td['candles']:
+        td["candles"] = td["candles"][-lim["candles"].get(tf, 100) :]
+        for c in td["candles"]:
             # Fields never populated anywhere -> drop
-            c.pop('trades', None)
-            c.pop('taker_buy_base', None)
+            c.pop("trades", None)
+            c.pop("taker_buy_base", None)
 
             # 1h keeps only the separately populated delta_ratio.
-            if tf == '1h':
-                c.pop('taker_buy_quote', None)
-                c.pop('delta', None)
+            if tf == "1h":
+                c.pop("taker_buy_quote", None)
+                c.pop("delta", None)
 
             # 4h/1d do not use per-candle delta fields.
-            elif tf in ('4h', '1d'):
-                c.pop('taker_buy_quote', None)
-                c.pop('delta', None)
-                c.pop('delta_ratio', None)
+            elif tf in ("4h", "1d"):
+                c.pop("taker_buy_quote", None)
+                c.pop("delta", None)
+                c.pop("delta_ratio", None)
             # Round OHLC adaptively
-            for k in ('open', 'high', 'low', 'close'):
+            for k in ("open", "high", "low", "close"):
                 if k in c:
                     c[k] = _rprice(c[k])
             # Round base volume; remove quote_volume from compact candles
-            if 'volume' in c:
-                c['volume'] = round(c['volume'], 2)
-            c.pop('quote_volume', None)
+            if "volume" in c:
+                c["volume"] = round(c["volume"], 2)
+            c.pop("quote_volume", None)
 
-    ex = out['data']['coin']['extras']
+    ex = out["data"]["coin"]["extras"]
 
     # Compact premium_index: omit unavailable fields
-    premium = ex.get('premium_index')
+    premium = ex.get("premium_index")
 
     if isinstance(premium, dict):
-        premium.pop('last_funding_rate', None)
-        premium.pop('next_funding_time', None)
+        premium.pop("last_funding_rate", None)
+        premium.pop("next_funding_time", None)
     elif premium is None:
-        ex.pop('premium_index', None)
+        ex.pop("premium_index", None)
 
-    pdh_data = ex.get('pdh_pdl')
+    pdh_data = ex.get("pdh_pdl")
     if isinstance(pdh_data, dict):
-        for key in ('prev_close', 'current_day_high', 'current_day_low', 'current_day_open'):
+        for key in (
+            "prev_close",
+            "current_day_high",
+            "current_day_low",
+            "current_day_open",
+        ):
             pdh_data.pop(key, None)
 
-    cvd_data = ex.get('cvd')
+    cvd_data = ex.get("cvd")
     if isinstance(cvd_data, dict):
-        cvd_data.pop('net_delta', None)
+        cvd_data.pop("net_delta", None)
 
     # --- Remove cvd_final (identical to total_buy_volume - total_sell_volume) ---
     if isinstance(cvd_data, dict):
-        cvd_data.pop('cvd_final', None)
+        cvd_data.pop("cvd_final", None)
 
     # --- Remove constant/derivable internals from volume profile range ---
-    for vp_key in ('volume_profile_5m', 'volume_profile_15m'):
+    for vp_key in ("volume_profile_5m", "volume_profile_15m"):
         vp = ex.get(vp_key)
         if isinstance(vp, dict):
-            pr = vp.get('price_range')
+            pr = vp.get("price_range")
             if isinstance(pr, dict):
-                pr.pop('bins', None)
-                pr.pop('bin_size', None)
+                pr.pop("bins", None)
+                pr.pop("bin_size", None)
 
     # --- Remove constant ATR period (always 14) ---
-    atr_data = ex.get('atr')
+    atr_data = ex.get("atr")
     if isinstance(atr_data, dict):
         for tf_atr in atr_data.values():
             if isinstance(tf_atr, dict):
-                tf_atr.pop('period', None)
-                tf_atr.pop('atr_pct', None)
+                tf_atr.pop("period", None)
+                tf_atr.pop("atr_pct", None)
 
     # --- Remove redundant raw whale trade records ---
-    for key in ('whale_trades_low', 'whale_trades', 'mega_whale_trades'):
+    for key in ("whale_trades_low", "whale_trades", "mega_whale_trades"):
         summary = ex.get(key)
         if isinstance(summary, dict):
-            summary.pop('trades', None)
-            summary.pop('count', None)
-            summary.pop('net_value', None)
+            summary.pop("trades", None)
+            summary.pop("count", None)
+            summary.pop("net_value", None)
 
     # --- Remove unused orderbook placeholder ---
-    ex.pop('orderbook', None)
+    ex.pop("orderbook", None)
 
     # --- Remove derivable mid_price and spread from orderbook depth ---
-    ob_depth = ex.get('orderbook_depth_multi')
+    ob_depth = ex.get("orderbook_depth_multi")
     if isinstance(ob_depth, dict):
-        ob_depth.pop('mid_price', None)
-        ob_depth.pop('spread', None)
-       
+        ob_depth.pop("mid_price", None)
+        ob_depth.pop("spread", None)
+
         # --- Remove derivable imbalance from each level ---
-        levels_map = ob_depth.get('levels')
+        levels_map = ob_depth.get("levels")
         if isinstance(levels_map, dict):
             for lvl in levels_map.values():
                 if isinstance(lvl, dict):
-                    lvl.pop('imbalance', None)
+                    lvl.pop("imbalance", None)
 
     # --- Derivatives truncation ---
-    d = ex.get('derivatives', {})
-    oi = d.get('open_interest', {})
-    for k, l in [('history_5m', '5m'), ('history_1h', '1h'), ('history_1d', '1d')]:
+    d = ex.get("derivatives", {})
+    oi = d.get("open_interest", {})
+    for k, l in [("history_5m", "5m"), ("history_1h", "1h"), ("history_1d", "1d")]:
         if isinstance(oi.get(k), list):
-            oi[k] = oi[k][-lim['oi'][l]:]
+            oi[k] = oi[k][-lim["oi"][l] :]
     # --- Remove diagnostic-only source from OI current ---
-    oi_current_rec = oi.get('current')
+    oi_current_rec = oi.get("current")
     if isinstance(oi_current_rec, dict):
-        oi_current_rec.pop('source', None)
-    if isinstance(d.get('funding_rate', {}).get('history'), list):
-        d['funding_rate']['history'] = d['funding_rate']['history'][-lim['funding']:]
+        oi_current_rec.pop("source", None)
+    if isinstance(d.get("funding_rate", {}).get("history"), list):
+        d["funding_rate"]["history"] = d["funding_rate"]["history"][-lim["funding"] :]
 
-    for key in ['global_long_short', 'top_trader_long_short', 'taker_volume']:
+    for key in ["global_long_short", "top_trader_long_short", "taker_volume"]:
         v = d.get(key)
         if isinstance(v, dict):
-            if isinstance(v.get('1h'), list):
-                v['1h'] = v['1h'][-lim['ls1h']:]
-            if isinstance(v.get('15m'), list):
-                v['15m'] = v['15m'][-lim['ls15m']:]
+            if isinstance(v.get("1h"), list):
+                v["1h"] = v["1h"][-lim["ls1h"] :]
+            if isinstance(v.get("15m"), list):
+                v["15m"] = v["15m"][-lim["ls15m"] :]
 
     # Compact L/S: long and short shares are derived from ratio.
-    for key in ('global_long_short', 'top_trader_long_short'):
+    for key in ("global_long_short", "top_trader_long_short"):
         series = d.get(key)
         if isinstance(series, dict):
-            for tf in ('1h', '15m'):
+            for tf in ("1h", "15m"):
                 rows = series.get(tf)
                 if isinstance(rows, list):
                     for row in rows:
                         if isinstance(row, dict):
-                            row.pop('long', None)
-                            row.pop('short', None)
+                            row.pop("long", None)
+                            row.pop("short", None)
 
     # --- Build 1h delta_ratio for the last 3 fully closed candles ---
     # Reuse the already-fetched 1h taker-volume data; no extra API request.
-    taker = d.get('taker_volume', {})
-    tf1h_candles = out['data']['coin']['timeframes'].get('1h', {}).get('candles', [])
+    taker = d.get("taker_volume", {})
+    tf1h_candles = out["data"]["coin"]["timeframes"].get("1h", {}).get("candles", [])
 
     for candle in tf1h_candles:
         if isinstance(candle, dict):
-            candle.pop('delta_ratio', None)
+            candle.pop("delta_ratio", None)
 
     try:
-        snapshot_ms = parse_iso(out['metadata']['timestamp'])
+        snapshot_ms = parse_iso(out["metadata"]["timestamp"])
     except (KeyError, TypeError, ValueError):
         snapshot_ms = None
 
@@ -1309,18 +1436,16 @@ def build_compact_output(full):
                 continue
 
             try:
-                candle_ms = parse_iso(candle['time'])
+                candle_ms = parse_iso(candle["time"])
             except (KeyError, TypeError, ValueError):
                 continue
 
             if candle_ms + 3_600_000 <= snapshot_ms:
                 candle_rows.append((candle_ms, candle))
 
-        target_candles = sorted(
-            candle_rows, key=lambda item: item[0]
-        )[-3:]
+        target_candles = sorted(candle_rows, key=lambda item: item[0])[-3:]
 
-        rows_1h = taker.get('1h')
+        rows_1h = taker.get("1h")
         taker_by_time = {}
 
         if isinstance(rows_1h, list):
@@ -1329,7 +1454,7 @@ def build_compact_output(full):
                     continue
 
                 try:
-                    row_ms = parse_iso(row['time'])
+                    row_ms = parse_iso(row["time"])
                 except (KeyError, TypeError, ValueError):
                     continue
 
@@ -1341,43 +1466,38 @@ def build_compact_output(full):
 
             if row is not None:
                 try:
-                    buy = float(row['buy_vol'])
-                    sell = float(row['sell_vol'])
+                    buy = float(row["buy_vol"])
+                    sell = float(row["sell_vol"])
                     total = buy + sell
 
-                    value = (
-                        (buy - sell) / total
-                        if total > 0 else None
-                    )
+                    value = (buy - sell) / total if total > 0 else None
 
                     if value is not None and -1.0 <= value <= 1.0:
                         delta_ratio = round(value, 4)
 
-                except (
-                    KeyError, TypeError, ValueError, OverflowError
-                ):
+                except (KeyError, TypeError, ValueError, OverflowError):
                     delta_ratio = None
 
             if delta_ratio is not None:
-                candle['delta_ratio'] = delta_ratio
+                candle["delta_ratio"] = delta_ratio
             else:
-                candle.pop('delta_ratio', None)
+                candle.pop("delta_ratio", None)
 
     # Keep only time and ratio in compact taker-volume records.
     if isinstance(taker, dict):
-        for tf in ('1h', '15m'):
+        for tf in ("1h", "15m"):
             rows = taker.get(tf)
 
             if isinstance(rows, list):
                 for row in rows:
                     if isinstance(row, dict):
-                        row.pop('buy_vol', None)
-                        row.pop('sell_vol', None)
+                        row.pop("buy_vol", None)
+                        row.pop("sell_vol", None)
 
     # Keep only closed, fresh high-frequency buckets
     for key, window_ms, limit in (
-        ('cvd_10s', 10000, lim['cvd_10s']),
-        ('buy_sell_1m', 60000, lim['buy_sell_1m'])
+        ("cvd_10s", 10000, lim["cvd_10s"]),
+        ("buy_sell_1m", 60000, lim["buy_sell_1m"]),
     ):
         rows = ex.get(key)
 
@@ -1389,7 +1509,7 @@ def build_compact_output(full):
 
         for row in rows:
             try:
-                close_ms = parse_iso(row['time']) + window_ms
+                close_ms = parse_iso(row["time"]) + window_ms
                 age_ms = snapshot_ms - close_ms
 
                 if 0 <= age_ms <= 3 * window_ms:
@@ -1404,65 +1524,70 @@ def build_compact_output(full):
             ex.pop(key, None)
 
     # --- Compact high-frequency order-flow buckets ---
-    for key in ('cvd_10s', 'buy_sell_1m'):
+    for key in ("cvd_10s", "buy_sell_1m"):
         rows = ex.get(key)
         if isinstance(rows, list):
             for row in rows:
                 if isinstance(row, dict):
-                    row.pop('buy', None)
-                    row.pop('sell', None)
-                    row.pop('count', None)
+                    row.pop("buy", None)
+                    row.pop("sell", None)
+                    row.pop("count", None)
 
     # --- Dominance compact ---
-    dom = out['data'].get('dominance', {})
+    dom = out["data"].get("dominance", {})
     for sym, symbol_data in dom.items():
         if isinstance(symbol_data, list):
-            dom[sym] = symbol_data[-lim['dominance']:]
+            dom[sym] = symbol_data[-lim["dominance"] :]
             continue
-        if not isinstance(symbol_data, dict) or 'error' in symbol_data:
+        if not isinstance(symbol_data, dict) or "error" in symbol_data:
             continue
         for tf, tf_data in symbol_data.items():
             if isinstance(tf_data, list):
-                symbol_data[tf] = tf_data[-lim['dominance']:]
+                symbol_data[tf] = tf_data[-lim["dominance"] :]
                 continue
             if not isinstance(tf_data, dict):
                 continue
-            candles = tf_data.get('candles')
+            candles = tf_data.get("candles")
             if isinstance(candles, list):
-                tf_data['candles'] = candles[-lim['dominance']:]
-                tf_data.pop('count', None)
+                tf_data["candles"] = candles[-lim["dominance"] :]
+                tf_data.pop("count", None)
                 # --- USDT.D compact: keep only time and close ---
-                if tf in ('1h', '4h'):
-                    for candle in tf_data['candles']:
+                if tf in ("1h", "4h"):
+                    for candle in tf_data["candles"]:
                         if isinstance(candle, dict):
-                            candle.pop('open', None)
-                            candle.pop('high', None)
-                            candle.pop('low', None)
-                            candle.pop('volume', None)
+                            candle.pop("open", None)
+                            candle.pop("high", None)
+                            candle.pop("low", None)
+                            candle.pop("volume", None)
 
-    if isinstance(ex.get('large_trade_clusters'), list):
-        ex['large_trade_clusters'] = ex['large_trade_clusters'][-lim['large_trade_clusters']:]
+    if isinstance(ex.get("large_trade_clusters"), list):
+        ex["large_trade_clusters"] = ex["large_trade_clusters"][
+            -lim["large_trade_clusters"] :
+        ]
 
-    out['metadata']['compact'] = True
+    out["metadata"]["compact"] = True
     return out
 
-if __name__ == '__main__':
-    symbol = os.environ.get('SYMBOL', 'SOLUSDT').strip().upper()
+
+if __name__ == "__main__":
+    symbol = os.environ.get("SYMBOL", "SOLUSDT").strip().upper()
     log(f"=== OKX Fetcher v6 (نهایی) | {symbol} ===")
     try:
         full_data = fetch_all_data(symbol)
         compact_data = build_compact_output(full_data)
         OUTPUT_DIR.mkdir(exist_ok=True)
         out_path = OUTPUT_DIR / f"{symbol}.json"
-        with open(out_path, 'w', encoding='utf-8') as f:
-            json.dump(compact_data, f, ensure_ascii=False, separators=(',', ':'))
+        with open(out_path, "w", encoding="utf-8") as f:
+            json.dump(compact_data, f, ensure_ascii=False, separators=(",", ":"))
         size_kb = out_path.stat().st_size / 1024
         log(f"\n✅ ذخیره شد: {out_path} ({size_kb:.1f} KB)")
-        log(f"   تعداد کندل: 5m={len(compact_data['data']['coin']['timeframes']['5m']['candles'])} "
+        log(
+            f"   تعداد کندل: 5m={len(compact_data['data']['coin']['timeframes']['5m']['candles'])} "
             f"| 15m={len(compact_data['data']['coin']['timeframes']['15m']['candles'])} "
             f"| 1h={len(compact_data['data']['coin']['timeframes']['1h']['candles'])} "
             f"| 4h={len(compact_data['data']['coin']['timeframes']['4h']['candles'])} "
-            f"| 1d={len(compact_data['data']['coin']['timeframes']['1d']['candles'])}")
+            f"| 1d={len(compact_data['data']['coin']['timeframes']['1d']['candles'])}"
+        )
     except Exception as e:
         log(f"❌ خطا: {e}")
         sys.exit(1)
