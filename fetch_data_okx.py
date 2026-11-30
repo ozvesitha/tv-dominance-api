@@ -1162,45 +1162,44 @@ def fetch_all_data(symbol: str):
 
     premium = None
 
+    if isinstance(mark_price, dict):
+        try:
+            mark_value = float(mark_price.get("markPx"))
 
-if isinstance(mark_price, dict):
-    try:
-        mark_value = float(mark_price.get("markPx"))
+            if math.isfinite(mark_value) and mark_value > 0:
+                premium = {"mark_price": mark_value}
 
-        if math.isfinite(mark_value) and mark_value > 0:
-            premium = {"mark_price": mark_value}
+                if isinstance(index_price, dict):
+                    try:
+                        index_value = float(index_price.get("idxPx"))
 
-            if isinstance(index_price, dict):
-                try:
-                    index_value = float(index_price.get("idxPx"))
+                        if math.isfinite(index_value) and index_value > 0:
+                            premium["index_price"] = index_value
 
-                    if math.isfinite(index_value) and index_value > 0:
-                        premium["index_price"] = index_value
+                    except (TypeError, ValueError, OverflowError):
+                        pass
 
-                except (TypeError, ValueError, OverflowError):
-                    pass
+        except (TypeError, ValueError, OverflowError):
+            premium = None
 
-    except (TypeError, ValueError, OverflowError):
-        premium = None
+    funding_data = {}
 
-funding_data = {}
+    if isinstance(funding_cur, dict):
+        try:
+            current_rate = float(funding_cur.get("current"))
 
-if isinstance(funding_cur, dict):
-    try:
-        current_rate = float(funding_cur.get("current"))
+            if math.isfinite(current_rate):
+                funding_data["current"] = current_rate
 
-        if math.isfinite(current_rate):
-            funding_data["current"] = current_rate
+        except (TypeError, ValueError, OverflowError):
+            pass
 
-    except (TypeError, ValueError, OverflowError):
-        pass
+        next_time = funding_cur.get("next_funding_time")
+        if next_time:
+            funding_data["next_funding_time"] = next_time
 
-    next_time = funding_cur.get("next_funding_time")
-    if next_time:
-        funding_data["next_funding_time"] = next_time
-
-if funding_hist:
-    funding_data["history"] = funding_hist
+    if funding_hist:
+        funding_data["history"] = funding_hist
 
     output = {
         "metadata": {
@@ -1278,6 +1277,11 @@ if funding_hist:
         },
     }
     return output
+
+def build_compact_output(full):
+    out = json.loads(json.dumps(full))
+    lim = COMPACT_LIMITS
+
 def build_compact_output(full):
     out = json.loads(json.dumps(full))
     lim = COMPACT_LIMITS
