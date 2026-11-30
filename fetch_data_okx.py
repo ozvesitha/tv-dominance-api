@@ -1057,7 +1057,7 @@ def fetch_all_data(symbol: str):
 
     premium = None
 
-    if isinstance(mark_price, dict):
+if isinstance(mark_price, dict):
     try:
         mark_value = float(mark_price.get('markPx'))
 
