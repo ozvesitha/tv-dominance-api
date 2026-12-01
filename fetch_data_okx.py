@@ -373,25 +373,42 @@ def fetch_okx_orderbook(symbol: str, contract_spec=None):
 
 
 # ======================== Open Interest (همگام‌سازی کامل واحد) ========================
-def fetch_okx_open_interest_current(symbol: str):
+def fetch_okx_open_interest_current(symbol: str, history_5m=None):
     """
-    current OI از همان endpoint rubik گرفته می‌شود تا با history هم‌واحد باشد.
-    نتیجه: current.oi_usd == history_5m[-1].oi_usd (تقریباً دقیق) → delta OI معنی‌دار.
-    fallback (اگر rubik خالی بود): از public endpoint + ضرب در mark_price.
+    Use the already-fetched 5m OI history for current OI.
+    Public API fallback is used only if valid history is unavailable.
     """
-    hist = fetch_okx_open_interest_hist(symbol, "5m", 1)
-    if hist:
-        return {
-            "oi_usd": hist[-1]["oi_usd"],
-            "time": hist[-1]["time"],
-            "source": "rubik_5m_last",
-        }
+    if isinstance(history_5m, list) and history_5m:
+        latest = history_5m[-1]
+
+        try:
+            oi_usd = float(latest["oi_usd"])
+            oi_time = latest["time"]
+
+            if (
+                math.isfinite(oi_usd)
+                and oi_usd >= 0
+                and isinstance(oi_time, str)
+                and oi_time
+            ):
+                return {
+                    "oi_usd": oi_usd,
+                    "time": oi_time,
+                    "source": "rubik_5m_last",
+                }
+
+        except (KeyError, TypeError, ValueError, OverflowError):
+            pass
+
     okx_symbol = to_okx_symbol(symbol)
     url = f"{OKX_BASE}/api/v5/public/open-interest?instId={okx_symbol}"
     data = safe_fetch(url)
+
     if not data or data.get("code") != "0" or not data.get("data"):
         return None
+
     d = data["data"][0]
+
     try:
         oi_contracts = float(d["oi"])
         if not math.isfinite(oi_contracts) or oi_contracts < 0:
@@ -405,13 +422,13 @@ def fetch_okx_open_interest_current(symbol: str):
             oi_usd = None
     except (KeyError, TypeError, ValueError, OverflowError):
         oi_usd = None
+
     return {
         "oi_contracts": oi_contracts,
         "oi_usd": oi_usd,
         "time": to_iso(int(d["ts"])),
         "source": "public_fallback",
     }
-
 
 def fetch_okx_open_interest_hist(symbol: str, period: str, limit: int):
     """
@@ -444,24 +461,46 @@ def fetch_okx_funding_history(symbol: str, limit: int):
         for d in raw
     ]
 
-
 def fetch_okx_funding_current(symbol: str):
     okx_symbol = to_okx_symbol(symbol)
     url = f"{OKX_BASE}/api/v5/public/funding-rate?instId={okx_symbol}"
     data = safe_fetch(url)
+
     if not data or data.get("code") != "0" or not data.get("data"):
         return None
-    d = data["data"][0]
-    return {
-        "current": float(d["fundingRate"]),
-        "next_funding_time": (
-            to_iso(int(d["nextFundingTime"])) if d.get("nextFundingTime") else None
-        ),
-        "prev_funding_time": (
-            to_iso(int(d["prevFundingTime"])) if d.get("prevFundingTime") else None
-        ),
-    }
 
+    d = data["data"][0]
+    result = {}
+
+    try:
+        raw_rate = float(d["fundingRate"])
+        prev_ms = int(d["prevFundingTime"])
+        next_ms = int(d["nextFundingTime"])
+
+        interval_ms = next_ms - prev_ms
+
+        if (
+            math.isfinite(raw_rate)
+            and 0 < interval_ms <= 24 * 60 * 60 * 1000
+        ):
+            rate_8h = raw_rate * (8 * 60 * 60 * 1000 / interval_ms)
+
+            if math.isfinite(rate_8h):
+                result["current"] = rate_8h
+
+    except (KeyError, TypeError, ValueError, OverflowError):
+        pass
+
+    try:
+        next_ms = int(d["nextFundingTime"])
+
+        if next_ms > 0:
+            result["next_funding_time"] = to_iso(next_ms)
+
+    except (KeyError, TypeError, ValueError, OverflowError):
+        pass
+
+    return result if result else None
 
 # ======================== Long/Short (Global + Top Trader جدا) ========================
 def _parse_ls_data(raw_data, period):
@@ -1103,10 +1142,18 @@ def fetch_all_data(symbol: str):
     log(f"📡 [4/8] Open Interest...")
     # قیمت mark برای premium_index لازم است
     mark_price = fetch_okx_mark_price(symbol)
-    oi_current = fetch_okx_open_interest_current(symbol)
-    oi_hist_5m = fetch_okx_open_interest_hist(symbol, "5m", OI_5M_LIMIT)
-    oi_hist_1h = fetch_okx_open_interest_hist(symbol, "1h", OI_1H_LIMIT)
-    oi_hist_1d = fetch_okx_open_interest_hist(symbol, "1d", OI_1D_LIMIT)
+    oi_hist_5m = fetch_okx_open_interest_hist(
+    symbol, "5m", OI_5M_LIMIT
+    )
+    oi_current = fetch_okx_open_interest_current(
+        symbol, oi_hist_5m
+    )
+    oi_hist_1h = fetch_okx_open_interest_hist(
+        symbol, "1h", OI_1H_LIMIT
+    )
+    oi_hist_1d = fetch_okx_open_interest_hist(
+        symbol, "1d", OI_1D_LIMIT
+    )
 
     log(f"📡 [5/8] Funding / L-S / Taker...")
     funding_hist = fetch_okx_funding_history(symbol, FUNDING_LIMIT)
@@ -1141,6 +1188,15 @@ def fetch_all_data(symbol: str):
     if orderbook and orderbook["bids"] and orderbook["asks"]:
         mid = (orderbook["bids"][0][0] + orderbook["asks"][0][0]) / 2
     ob_multi = compute_orderbook_multi(orderbook, mid)
+    if isinstance(ob_multi, dict) and isinstance(orderbook, dict):
+        try:
+            ob_ts_ms = int(orderbook["lastUpdateId"])
+
+            if ob_ts_ms > 0:
+                ob_multi["snapshot_time"] = to_iso(ob_ts_ms)
+
+        except (KeyError, TypeError, ValueError, OverflowError):
+            pass
     vwap = compute_vwap(timeframe_data["15m"]["candles"], 96)
     atr = {tf: compute_atr(timeframe_data[tf]["candles"], 14) for tf in TIMEFRAMES}
     pdh_pdl = compute_pdh_pdl(timeframe_data["1d"]["candles"], current_day_candle)
@@ -1398,13 +1454,46 @@ def build_compact_output(full):
     if isinstance(d.get("funding_rate", {}).get("history"), list):
         d["funding_rate"]["history"] = d["funding_rate"]["history"][-lim["funding"] :]
 
-    for key in ["global_long_short", "top_trader_long_short", "taker_volume"]:
-        v = d.get(key)
-        if isinstance(v, dict):
-            if isinstance(v.get("1h"), list):
-                v["1h"] = v["1h"][-lim["ls1h"] :]
-            if isinstance(v.get("15m"), list):
-                v["15m"] = v["15m"][-lim["ls15m"] :]
+    try:
+        snapshot_ms = parse_iso(out["metadata"]["timestamp"])
+    except (KeyError, TypeError, ValueError):
+        snapshot_ms = None
+
+    for key in (
+        "global_long_short",
+        "top_trader_long_short",
+        "taker_volume",
+    ):
+        series = d.get(key)
+
+        if not isinstance(series, dict):
+            continue
+
+        for tf, duration_ms, limit_key in (
+            ("1h", 3_600_000, "ls1h"),
+            ("15m", 900_000, "ls15m"),
+        ):
+            rows = series.get(tf)
+
+            if not isinstance(rows, list):
+                continue
+
+            closed_rows = []
+
+            if snapshot_ms is not None:
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+
+                    try:
+                        close_ms = parse_iso(row["time"]) + duration_ms
+                    except (KeyError, TypeError, ValueError):
+                        continue
+
+                    if close_ms <= snapshot_ms:
+                        closed_rows.append(row)
+
+            series[tf] = closed_rows[-lim[limit_key]:]
 
     # Compact L/S: long and short shares are derived from ratio.
     for key in ("global_long_short", "top_trader_long_short"):
@@ -1426,11 +1515,6 @@ def build_compact_output(full):
     for candle in tf1h_candles:
         if isinstance(candle, dict):
             candle.pop("delta_ratio", None)
-
-    try:
-        snapshot_ms = parse_iso(out["metadata"]["timestamp"])
-    except (KeyError, TypeError, ValueError):
-        snapshot_ms = None
 
     if snapshot_ms is not None and isinstance(taker, dict):
         candle_rows = []
