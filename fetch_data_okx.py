@@ -93,8 +93,9 @@ def iter_complete_15m_groups(rows):
 
         if (
             len(times) == 3
-            and times[1] - times[0] == 300_000
-            and times[2] - times[1] == 300_000
+            and times[0] == bucket_ms
+            and times[1] == bucket_ms + 300_000
+            and times[2] == bucket_ms + 600_000
         ):
             yield bucket_ms, [by_time[t] for t in times]
 
@@ -253,23 +254,39 @@ def fetch_okx_candles(symbol: str, timeframe: str, custom_limit: int = None):
 # ======================== تریدها ========================
 def fetch_okx_trades(symbol: str, target_limit: int = 50000, contract_spec=None):
     if not contract_spec:
-        return [], []
+        return [], [], False
 
     okx_symbol = to_okx_symbol(symbol)
     all_trades = []
     seen_ids = set()
     after = None
+    fetch_complete = True
+    received_valid_response = False
 
-    for _ in range(target_limit // 100):
+    for _ in range(max(1, target_limit // 100)):
         url = f"{OKX_BASE}/api/v5/market/history-trades?instId={okx_symbol}&limit=100"
+
         if after:
             url += f"&after={after}"
 
         res = safe_fetch(url)
-        if not res or res.get("code") != "0" or not res.get("data"):
+
+        if not res or res.get("code") != "0":
+            fetch_complete = False
             break
 
-        for t in res["data"]:
+        rows = res.get("data")
+
+        if not isinstance(rows, list):
+            fetch_complete = False
+            break
+
+        received_valid_response = True
+
+        if not rows:
+            break
+
+        for t in rows:
             try:
                 trade_id = t["tradeId"]
                 if trade_id in seen_ids:
@@ -287,36 +304,58 @@ def fetch_okx_trades(symbol: str, target_limit: int = 50000, contract_spec=None)
                 ):
                     continue
 
-                amount = contracts_to_base_qty(price, contracts, contract_spec)
+                amount = contracts_to_base_qty(
+                    price, contracts, contract_spec
+                )
+
                 if amount is None or not math.isfinite(amount) or amount <= 0:
                     continue
 
                 quote = price * amount
+
                 if not math.isfinite(quote) or quote <= 0:
                     continue
 
                 seen_ids.add(trade_id)
-                all_trades.append(
-                    {
-                        "time": to_iso(int(t["ts"])),
-                        "price": price,
-                        "amount": amount,
-                        "quote": quote,
-                        "side": t["side"],
-                    }
-                )
+
+                all_trades.append({
+                    "time": to_iso(int(t["ts"])),
+                    "price": price,
+                    "amount": amount,
+                    "quote": quote,
+                    "side": t["side"],
+                })
 
             except (KeyError, TypeError, ValueError, OverflowError):
                 continue
 
-        after = res["data"][-1]["tradeId"]
+        try:
+            after = rows[-1]["tradeId"]
+
+            if not after:
+                raise ValueError("Invalid last trade ID")
+
+        except (KeyError, TypeError, ValueError):
+            fetch_complete = False
+            break
+
         time.sleep(0.1)
+
+    if not received_valid_response:
+        fetch_complete = False
+
+    if not fetch_complete:
+        log("⚠️ Trade history incomplete; trade-derived data unavailable.")
+        return [], [], False
 
     all_trades.sort(key=lambda x: parse_iso(x["time"]))
 
-    whales = [t for t in all_trades if t["quote"] >= WHALE_THRESHOLD_LOW]
-    return all_trades, whales
+    whales = [
+        t for t in all_trades
+        if t["quote"] >= WHALE_THRESHOLD_LOW
+    ]
 
+    return all_trades, whales, True
 
 # ======================== عمق بازار ========================
 def fetch_okx_orderbook(symbol: str, contract_spec=None):
@@ -430,35 +469,121 @@ def fetch_okx_open_interest_current(symbol: str, history_5m=None):
         "source": "public_fallback",
     }
 
+
 def fetch_okx_open_interest_hist(symbol: str, period: str, limit: int):
     """
-    تاریخچه OI از rubik/stat/contracts/open-interest-volume.
-    مقدار oi به USD است (ارزش دلاری).
+    OI history from OKX rubik endpoint.
+    oi is USD-denominated.
+    Returns valid, unique records in ascending time order.
     """
     base = symbol.replace("USDT", "")
     period_map = {"5m": "5m", "1h": "1H", "1d": "1D"}
-    p = period_map[period]
-    url = f"{OKX_BASE}/api/v5/rubik/stat/contracts/open-interest-volume?ccy={base}&period={p}"
-    data = safe_fetch(url)
-    if not data or data.get("code") != "0" or not data.get("data"):
-        return []
-    raw = data["data"][:limit]
-    raw.reverse()  # صعودی
-    return [{"time": to_iso(int(d[0])), "oi_usd": float(d[1])} for d in raw]
 
+    if period not in period_map or not isinstance(limit, int) or limit <= 0:
+        return []
+
+    p = period_map[period]
+    url = (
+        f"{OKX_BASE}/api/v5/rubik/stat/contracts/"
+        f"open-interest-volume?ccy={base}&period={p}"
+    )
+
+    data = safe_fetch(url)
+
+    if not isinstance(data, dict) or data.get("code") != "0":
+        return []
+
+    raw = data.get("data")
+
+    if not isinstance(raw, list):
+        return []
+
+    records = {}
+
+    for row in raw:
+        if not isinstance(row, (list, tuple)) or len(row) < 2:
+            continue
+
+        try:
+            ts_ms = int(row[0])
+            oi_usd = float(row[1])
+
+            if (
+                ts_ms <= 0
+                or not math.isfinite(oi_usd)
+                or oi_usd < 0
+            ):
+                continue
+
+            record_time = to_iso(ts_ms)
+
+        except (TypeError, ValueError, OverflowError, OSError):
+            continue
+
+        records[ts_ms] = {
+            "time": record_time,
+            "oi_usd": oi_usd,
+        }
+
+    sorted_times = sorted(records)
+
+    return [
+        records[ts]
+        for ts in sorted_times[-limit:]
+    ]
 
 # ======================== Funding ========================
 def fetch_okx_funding_history(symbol: str, limit: int):
-    okx_symbol = to_okx_symbol(symbol)
-    url = f"{OKX_BASE}/api/v5/public/funding-rate-history?instId={okx_symbol}&limit={limit}"
-    data = safe_fetch(url)
-    if not data or data.get("code") != "0" or not data.get("data"):
+    if not isinstance(limit, int) or limit <= 0:
         return []
-    raw = data["data"]
-    raw.reverse()  # صعودی
+
+    okx_symbol = to_okx_symbol(symbol)
+    url = (
+        f"{OKX_BASE}/api/v5/public/funding-rate-history"
+        f"?instId={okx_symbol}&limit={limit}"
+    )
+
+    data = safe_fetch(url)
+
+    if not isinstance(data, dict) or data.get("code") != "0":
+        return []
+
+    raw = data.get("data")
+
+    if not isinstance(raw, list):
+        return []
+
+    records = {}
+
+    for row in raw:
+        if not isinstance(row, dict):
+            continue
+
+        try:
+            ts_ms = int(row["fundingTime"])
+            rate = float(row["fundingRate"])
+
+            if (
+                ts_ms <= 0
+                or not math.isfinite(rate)
+            ):
+                continue
+
+            record_time = to_iso(ts_ms)
+
+        except (KeyError, TypeError, ValueError, OverflowError, OSError):
+            continue
+
+        records[ts_ms] = {
+            "time": record_time,
+            "rate": rate,
+        }
+
+    sorted_times = sorted(records)
+
     return [
-        {"time": to_iso(int(d["fundingTime"])), "rate": float(d["fundingRate"])}
-        for d in raw
+        records[ts]
+        for ts in sorted_times[-limit:]
     ]
 
 def fetch_okx_funding_current(symbol: str):
@@ -504,15 +629,40 @@ def fetch_okx_funding_current(symbol: str):
 
 # ======================== Long/Short (Global + Top Trader جدا) ========================
 def _parse_ls_data(raw_data, period):
-    res = []
+    if not isinstance(raw_data, list):
+        return []
+
+    records = {}
+
     for d in raw_data:
-        ratio = float(d[1])
-        short = 1 / (1 + ratio) if ratio > 0 else 0
-        long_ = ratio / (1 + ratio) if ratio > 0 else 0
-        res.append(
-            {"time": to_iso(int(d[0])), "long": long_, "short": short, "ratio": ratio}
-        )
-    res.reverse()  # صعودی
+        if not isinstance(d, (list, tuple)) or len(d) < 2:
+            continue
+
+        try:
+            ts_ms = int(d[0])
+            ratio = float(d[1])
+
+            if (
+                ts_ms <= 0
+                or not math.isfinite(ratio)
+                or ratio < 0
+            ):
+                continue
+
+            long_ = ratio / (1.0 + ratio)
+            short = 1.0 / (1.0 + ratio)
+
+            records[ts_ms] = {
+                "time": to_iso(ts_ms),
+                "long": long_,
+                "short": short,
+                "ratio": ratio,
+            }
+
+        except (TypeError, ValueError, OverflowError, OSError):
+            continue
+
+    res = [records[ts] for ts in sorted(records)]
 
     if period == "15m":
         agg = []
@@ -520,19 +670,18 @@ def _parse_ls_data(raw_data, period):
         for bucket_ms, chunk in iter_complete_15m_groups(res):
             ratio_avg = sum(c["ratio"] for c in chunk) / 3
 
-            if ratio_avg < 0:
+            if not math.isfinite(ratio_avg) or ratio_avg < 0:
                 continue
 
-            agg.append(
-                {
-                    "time": to_iso(bucket_ms),
-                    "long": ratio_avg / (1 + ratio_avg),
-                    "short": 1 / (1 + ratio_avg),
-                    "ratio": ratio_avg,
-                }
-            )
+            agg.append({
+                "time": to_iso(bucket_ms),
+                "long": ratio_avg / (1.0 + ratio_avg),
+                "short": 1.0 / (1.0 + ratio_avg),
+                "ratio": ratio_avg,
+            })
 
         return agg
+
     return res
 
 
@@ -567,44 +716,75 @@ def fetch_okx_top_trader_ls(symbol: str, period: str, limit: int):
 def fetch_okx_taker_volume(symbol: str, period: str, limit: int):
     base = symbol.replace("USDT", "")
     period_map = {"5m": "5m", "15m": "5m", "1h": "1H"}
+
+    if period not in period_map or not isinstance(limit, int) or limit <= 0:
+        return []
+
     p = period_map[period]
+
     url = (
         f"{OKX_BASE}/api/v5/rubik/stat/taker-volume"
         f"?ccy={base}&instType=CONTRACTS&period={p}"
     )
+
     data = safe_fetch(url)
 
-    if not data or data.get("code") != "0" or not data.get("data"):
+    if not isinstance(data, dict) or data.get("code") != "0":
+        return []
+
+    raw = data.get("data")
+
+    if not isinstance(raw, list):
         return []
 
     def make_row(ts, buy, sell):
-        row = {"time": to_iso(ts), "buy_vol": buy, "sell_vol": sell}
+        row = {
+            "time": to_iso(ts),
+            "buy_vol": buy,
+            "sell_vol": sell,
+        }
 
         if sell > 0:
             ratio = buy / sell
-            row["ratio"] = ratio if math.isfinite(ratio) else "INF"
+
+            if math.isfinite(ratio):
+                row["ratio"] = ratio
+
         elif buy > 0:
             row["ratio"] = "INF"
 
         return row
 
-    res = []
+    records = {}
 
-    for d in data["data"]:
+    for d in raw:
+        if not isinstance(d, (list, tuple)) or len(d) < 3:
+            continue
+
         try:
             ts = int(d[0])
             sell = float(d[1])
             buy = float(d[2])
 
-            if not math.isfinite(buy) or not math.isfinite(sell) or buy < 0 or sell < 0:
+            if (
+                ts <= 0
+                or not math.isfinite(buy)
+                or not math.isfinite(sell)
+                or buy < 0
+                or sell < 0
+                or not math.isfinite(buy + sell)
+            ):
                 continue
 
-            res.append(make_row(ts, buy, sell))
+            records[ts] = (buy, sell)
 
-        except (IndexError, TypeError, ValueError, OverflowError):
+        except (TypeError, ValueError, OverflowError, OSError):
             continue
 
-    res.reverse()
+    res = [
+        make_row(ts, buy, sell)
+        for ts, (buy, sell) in sorted(records.items())
+    ]
 
     if period == "15m":
         agg = []
@@ -613,12 +793,19 @@ def fetch_okx_taker_volume(symbol: str, period: str, limit: int):
             buy = sum(c["buy_vol"] for c in chunk)
             sell = sum(c["sell_vol"] for c in chunk)
 
+            if (
+                not math.isfinite(buy)
+                or not math.isfinite(sell)
+                or buy < 0
+                or sell < 0
+            ):
+                continue
+
             agg.append(make_row(bucket_ms, buy, sell))
 
         return agg[-limit:]
 
     return res[-limit:]
-
 
 # ======================== Ticker / Mark / Index ========================
 def fetch_okx_ticker(symbol: str):
@@ -664,30 +851,64 @@ def fetch_dominance(symbol: str, timeframes: list, limit: int):
     except:
         return None
 
-
 # ======================== محاسبات ========================
 def compute_cvd(trades, cvd_10s=None):
-    if not trades:
+    if not isinstance(trades, list) or not trades:
         return None
-    buy = sell = 0.0
+
+    buy = 0.0
+    sell = 0.0
+
     for t in trades:
-        if t["side"] == "buy":
-            buy += t["quote"]
-        else:
-            sell += t["quote"]
+        try:
+            quote = float(t["quote"])
+            side = t["side"]
+
+            if (
+                not math.isfinite(quote)
+                or quote <= 0
+                or side not in ("buy", "sell")
+            ):
+                return None
+
+            if side == "buy":
+                buy += quote
+            else:
+                sell += quote
+
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return None
+
     cvd = buy - sell
-    cvd_min = cvd_max = cvd
-    if cvd_10s:
-        cvd_min = min(b["cvd_cum"] for b in cvd_10s)
-        cvd_max = max(b["cvd_cum"] for b in cvd_10s)
-    return {
+
+    if not math.isfinite(buy) or not math.isfinite(sell):
+        return None
+
+    result = {
         "total_buy_volume": buy,
         "total_sell_volume": sell,
-        "net_delta": cvd,
-        "cvd_final": cvd,
-        "cvd_min": cvd_min,
-        "cvd_max": cvd_max,
     }
+
+    # Include the initial zero anchor in cumulative CVD extrema.
+    if isinstance(cvd_10s, list) and cvd_10s:
+        values = [0.0]
+
+        for bucket in cvd_10s:
+            try:
+                value = float(bucket["cvd_cum"])
+
+                if not math.isfinite(value):
+                    return None
+
+                values.append(value)
+
+            except (KeyError, TypeError, ValueError, OverflowError):
+                return None
+
+        result["cvd_min"] = min(values)
+        result["cvd_max"] = max(values)
+
+    return result
 
 
 def aggregate_cvd_10s(trades, window_ms=10000):
@@ -843,6 +1064,9 @@ def classify_whales(trades, low, mid, mega):
 
 
 def summarize_whales(lst):
+    if lst is None:
+        return None
+    
     if not lst:
         return {
             "count": 0,
@@ -913,17 +1137,38 @@ def compute_orderbook_multi(ob, mid):
 
 
 def compute_vwap(candles, n):
-    if not isinstance(candles, list) or not candles:
+    if not isinstance(candles, list):
         return None
 
     if not isinstance(n, int) or n <= 0:
         return None
 
+    # VWAP 24h requires 96 consecutive closed 15m candles.
+    if len(candles) < n:
+        return None
+
     recent = candles[-n:]
+
+    # Validate chronological continuity (15m = 900,000 ms).
+    timestamps = []
+
+    for c in recent:
+        if not isinstance(c, dict):
+            return None
+
+        try:
+            timestamps.append(parse_iso(c["time"]))
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    if any(
+        timestamps[i] - timestamps[i - 1] != 900_000
+        for i in range(1, len(timestamps))
+    ):
+        return None
 
     total_quote_volume = 0.0
     total_base_volume = 0.0
-    valid_count = 0
 
     for c in recent:
         try:
@@ -947,12 +1192,19 @@ def compute_vwap(candles, n):
 
         total_base_volume += base_volume
         total_quote_volume += quote_volume
-        valid_count += 1
 
-    if valid_count == 0 or total_base_volume <= 0:
+        if (
+            not math.isfinite(total_base_volume)
+            or not math.isfinite(total_quote_volume)
+        ):
+            return None
+
+    if total_base_volume <= 0:
         return None
 
-    return total_quote_volume / total_base_volume
+    vwap = total_quote_volume / total_base_volume
+
+    return vwap if math.isfinite(vwap) and vwap > 0 else None
 
 
 def compute_atr(candles, period=14):
@@ -1129,10 +1381,18 @@ def fetch_all_data(symbol: str):
     contract_spec = fetch_okx_contract_spec(symbol)
 
     if contract_spec:
-        all_trades, whale_trades = fetch_okx_trades(symbol, 50000, contract_spec)
+        all_trades, whale_trades, trades_available = fetch_okx_trades(
+            symbol, 50000, contract_spec
+        )
     else:
         all_trades, whale_trades = [], []
+        trades_available = False
         log("⚠️ Contract spec unavailable; trade-derived data unavailable.")
+
+    log(
+        f"  کل: {len(all_trades)} | وال: {len(whale_trades)}"
+        f" | Trade Data: {'OK' if trades_available else 'UNAVAILABLE'}"
+    )
 
     log(f"  کل: {len(all_trades)} | وال: {len(whale_trades)}")
 
@@ -1170,19 +1430,34 @@ def fetch_all_data(symbol: str):
     index_price = fetch_okx_index_price(symbol)
 
     log(f"🧮 [7/8] محاسبات: CVD / Delta / Depth / VP / Cascade...")
-    cvd10s = aggregate_cvd_10s(all_trades)
-    bs1m = aggregate_buy_sell_1m(all_trades)
-    cvd = compute_cvd(all_trades, cvd10s)
-    large = extract_large_trades(whale_trades, WHALE_THRESHOLD, 20)
-    lw, mw, gw = classify_whales(
-        whale_trades, WHALE_THRESHOLD_LOW, WHALE_THRESHOLD, MEGA_WHALE_THRESHOLD
-    )
+    if trades_available:
+        cvd10s = aggregate_cvd_10s(all_trades)
+        bs1m = aggregate_buy_sell_1m(all_trades)
+        cvd = compute_cvd(all_trades, cvd10s)
+
+        large = extract_large_trades(
+            whale_trades, WHALE_THRESHOLD, 20
+        )
+
+        lw, mw, gw = classify_whales(
+            whale_trades,
+            WHALE_THRESHOLD_LOW,
+            WHALE_THRESHOLD,
+            MEGA_WHALE_THRESHOLD
+        )
+    else:
+        cvd10s = None
+        bs1m = None
+        cvd = None
+        large = None
+        lw = mw = gw = None
 
     # delta برای کندل‌ها از تریدهای واقعی
-    for tf in ["5m", "15m"]:
-        timeframe_data[tf]["candles"] = enrich_candles_with_delta(
-            timeframe_data[tf]["candles"], all_trades
-        )
+    if trades_available:
+        for tf in ["5m", "15m"]:
+            timeframe_data[tf]["candles"] = enrich_candles_with_delta(
+                timeframe_data[tf]["candles"], all_trades
+            )
 
     mid = None
     if orderbook and orderbook["bids"] and orderbook["asks"]:
@@ -1202,7 +1477,10 @@ def fetch_all_data(symbol: str):
     pdh_pdl = compute_pdh_pdl(timeframe_data["1d"]["candles"], current_day_candle)
     vp5m = compute_vp(timeframe_data["5m"]["candles"])
     vp15m = compute_vp(timeframe_data["15m"]["candles"])
-    large_trade_clusters = detect_large_trade_clusters(all_trades)
+    large_trade_clusters = (
+    detect_large_trade_clusters(all_trades)
+    if trades_available else None
+    )
 
     log(f"🔄 [8/8] USDT.D...")
     dom_data = fetch_dominance(
@@ -1334,9 +1612,31 @@ def fetch_all_data(symbol: str):
     }
     return output
 
-def build_compact_output(full):
-    out = json.loads(json.dumps(full))
-    lim = COMPACT_LIMITS
+def strip_none_fields(value):
+    if isinstance(value, dict):
+        cleaned = {}
+
+        for key, item in value.items():
+            if item is None:
+                continue
+
+            item = strip_none_fields(item)
+
+            if isinstance(item, dict) and not item:
+                continue
+
+            cleaned[key] = item
+
+        return cleaned
+
+    if isinstance(value, list):
+        return [
+            strip_none_fields(item)
+            for item in value
+            if item is not None
+        ]
+
+    return value
 
 def build_compact_output(full):
     out = json.loads(json.dumps(full))
@@ -1654,6 +1954,7 @@ def build_compact_output(full):
         ]
 
     out["metadata"]["compact"] = True
+    out = strip_none_fields(out)
     return out
 
 
