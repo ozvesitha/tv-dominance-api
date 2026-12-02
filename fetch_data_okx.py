@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 import requests
 import math
+HTTP_SESSION = requests.Session()
 
 # ======================== تنظیمات ========================
 TIMEFRAMES = ["5m", "15m", "1h", "4h", "1d"]
@@ -100,19 +101,57 @@ def iter_complete_15m_groups(rows):
             yield bucket_ms, [by_time[t] for t in times]
 
 
-def safe_fetch(url: str, retries: int = 2):
-    for i in range(retries + 1):
+
+def safe_fetch(
+    url: str,
+    retries: int = 2,
+    timeout: int = EXCHANGE_TIMEOUT
+):
+    for attempt in range(retries + 1):
+        retry_after = None
+
         try:
-            res = requests.get(url, timeout=EXCHANGE_TIMEOUT)
+            res = HTTP_SESSION.get(url, timeout=timeout)
+
             if res.status_code == 200:
-                return res.json()
-            if i == retries:
+                try:
+                    return res.json()
+                except ValueError:
+                    pass
+
+            elif res.status_code != 429 and not (
+                500 <= res.status_code < 600
+            ):
                 return None
-            time.sleep(0.4 * (i + 1))
-        except Exception:
-            if i == retries:
-                return None
-            time.sleep(0.4 * (i + 1))
+
+            try:
+                retry_after = float(
+                    res.headers.get("Retry-After", "")
+                )
+
+                if (
+                    not math.isfinite(retry_after)
+                    or retry_after < 0
+                ):
+                    retry_after = None
+
+            except (TypeError, ValueError, OverflowError):
+                retry_after = None
+
+        except requests.exceptions.RequestException:
+            pass
+
+        if attempt < retries:
+            backoff = min(8.0, 0.5 * (2 ** attempt))
+            jitter = random.uniform(0.0, 0.25)
+
+            delay = max(
+                backoff + jitter,
+                retry_after if retry_after is not None else 0.0
+            )
+
+            time.sleep(delay)
+
     return None
 
 
@@ -341,8 +380,9 @@ def fetch_okx_trades(symbol: str, target_limit: int = 50000, contract_spec=None)
 
         time.sleep(0.1)
 
-    if not received_valid_response:
-        fetch_complete = False
+    if not received_valid_response or not all_trades:
+        log("⚠️ No valid trade sample; trade-derived data unavailable.")
+        return [], [], False
 
     if not fetch_complete:
         log("⚠️ Trade history incomplete; trade-derived data unavailable.")
@@ -413,32 +453,33 @@ def fetch_okx_orderbook(symbol: str, contract_spec=None):
 
 # ======================== Open Interest (همگام‌سازی کامل واحد) ========================
 def fetch_okx_open_interest_current(symbol: str, history_5m=None):
-    """
-    Use the already-fetched 5m OI history for current OI.
-    Public API fallback is used only if valid history is unavailable.
-    """
+    now_ms = int(time.time() * 1000)
+
+    # Prefer the latest closed and fresh 5m Rubik record.
     if isinstance(history_5m, list) and history_5m:
         latest = history_5m[-1]
 
         try:
             oi_usd = float(latest["oi_usd"])
             oi_time = latest["time"]
+            close_ms = parse_iso(oi_time) + 300_000
+            age_ms = now_ms - close_ms
 
             if (
                 math.isfinite(oi_usd)
                 and oi_usd >= 0
-                and isinstance(oi_time, str)
-                and oi_time
+                and 0 <= age_ms <= 300_000
             ):
                 return {
                     "oi_usd": oi_usd,
                     "time": oi_time,
-                    "source": "rubik_5m_last",
+                    "src": "r",
                 }
 
         except (KeyError, TypeError, ValueError, OverflowError):
             pass
 
+    # Fallback: instrument-specific public OI snapshot.
     okx_symbol = to_okx_symbol(symbol)
     url = f"{OKX_BASE}/api/v5/public/open-interest?instId={okx_symbol}"
     data = safe_fetch(url)
@@ -446,28 +487,28 @@ def fetch_okx_open_interest_current(symbol: str, history_5m=None):
     if not data or data.get("code") != "0" or not data.get("data"):
         return None
 
-    d = data["data"][0]
-
     try:
-        oi_contracts = float(d["oi"])
-        if not math.isfinite(oi_contracts) or oi_contracts < 0:
-            oi_contracts = None
-    except (KeyError, TypeError, ValueError, OverflowError):
-        oi_contracts = None
-
-    try:
+        d = data["data"][0]
         oi_usd = float(d["oiUsd"])
-        if not math.isfinite(oi_usd) or oi_usd < 0:
-            oi_usd = None
-    except (KeyError, TypeError, ValueError, OverflowError):
-        oi_usd = None
+        ts_ms = int(d["ts"])
+        age_ms = now_ms - ts_ms
 
-    return {
-        "oi_contracts": oi_contracts,
-        "oi_usd": oi_usd,
-        "time": to_iso(int(d["ts"])),
-        "source": "public_fallback",
-    }
+        if (
+            not math.isfinite(oi_usd)
+            or oi_usd < 0
+            or ts_ms <= 0
+            or not 0 <= age_ms <= 300_000
+        ):
+            return None
+
+        return {
+            "oi_usd": oi_usd,
+            "time": to_iso(ts_ms),
+            "src": "p",
+        }
+
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
+        return None
 
 
 def fetch_okx_open_interest_hist(symbol: str, period: str, limit: int):
@@ -668,17 +709,30 @@ def _parse_ls_data(raw_data, period):
         agg = []
 
         for bucket_ms, chunk in iter_complete_15m_groups(res):
-            ratio_avg = sum(c["ratio"] for c in chunk) / 3
+            
+            long_avg = sum(c["long"] for c in chunk) / 3
+            short_avg = sum(c["short"] for c in chunk) / 3
 
-            if not math.isfinite(ratio_avg) or ratio_avg < 0:
+            if (
+                not math.isfinite(long_avg)
+                or not math.isfinite(short_avg)
+                or long_avg < 0
+                or short_avg <= 0
+            ):
+                continue
+
+            ratio_avg = long_avg / short_avg
+
+            if not math.isfinite(ratio_avg):
                 continue
 
             agg.append({
                 "time": to_iso(bucket_ms),
-                "long": ratio_avg / (1.0 + ratio_avg),
-                "short": 1.0 / (1.0 + ratio_avg),
+                "long": long_avg,
+                "short": short_avg,
                 "ratio": ratio_avg,
             })
+
 
         return agg
 
@@ -841,15 +895,19 @@ def fetch_okx_index_price(symbol: str):
 
 
 # ======================== Dominance ========================
+
 def fetch_dominance(symbol: str, timeframes: list, limit: int):
-    url = f"{DOMINANCE_API_URL}?symbol={symbol}&timeframes={','.join(timeframes)}&limit={limit}"
-    try:
-        res = requests.get(url, timeout=DOMINANCE_TIMEOUT)
-        if res.status_code == 200:
-            return res.json()
+    url = (
+        f"{DOMINANCE_API_URL}?symbol={symbol}"
+        f"&timeframes={','.join(timeframes)}&limit={limit}"
+    )
+
+    data = safe_fetch(url, timeout=DOMINANCE_TIMEOUT)
+
+    if not isinstance(data, dict) or "data" not in data:
         return None
-    except:
-        return None
+
+    return data
 
 # ======================== محاسبات ========================
 def compute_cvd(trades, cvd_10s=None):
@@ -1242,30 +1300,93 @@ def compute_pdh_pdl(candles_1d, current_candle=None):
 
 
 def compute_vp(candles, bins=50, value_area_pct=0.7):
-    if not candles:
+    if not isinstance(candles, list) or not candles:
         return None
-    mn = min(c["low"] for c in candles)
-    mx = max(c["high"] for c in candles)
-    if mn == mx:
+
+    if not isinstance(bins, int) or bins <= 0:
         return None
+
+    try:
+        value_area_pct = float(value_area_pct)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+    if (
+        not math.isfinite(value_area_pct)
+        or not 0 < value_area_pct <= 1
+    ):
+        return None
+
+    valid_candles = []
+
+    for c in candles:
+        if not isinstance(c, dict):
+            return None
+
+        try:
+            low = float(c["low"])
+            high = float(c["high"])
+            volume = float(c["volume"])
+
+            if (
+                not math.isfinite(low)
+                or not math.isfinite(high)
+                or not math.isfinite(volume)
+                or low <= 0
+                or high < low
+                or volume < 0
+            ):
+                return None
+
+            valid_candles.append({
+                "low": low,
+                "high": high,
+                "volume": volume,
+            })
+
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return None
+
+    mn = min(c["low"] for c in valid_candles)
+    mx = max(c["high"] for c in valid_candles)
+
+    if not math.isfinite(mn) or not math.isfinite(mx) or mx <= mn:
+        return None
+
     bs = (mx - mn) / bins
     profile = [0.0] * bins
-    for c in candles:
-        lb = max(0, int((c["low"] - mn) / bs))
-        hb = min(bins - 1, int((c["high"] - mn) / bs))
-        vpb = c["volume"] / max(1, hb - lb + 1)
+
+    for c in valid_candles:
+        lb = max(0, min(bins - 1, int((c["low"] - mn) / bs)))
+        hb = max(0, min(bins - 1, int((c["high"] - mn) / bs)))
+
+        if hb < lb:
+            return None
+
+        vpb = c["volume"] / (hb - lb + 1)
+
         for i in range(lb, hb + 1):
             profile[i] += vpb
 
+    if any(not math.isfinite(v) or v < 0 for v in profile):
+        return None
+
+    total = sum(profile)
+
+    if not math.isfinite(total) or total <= 0:
+        return None
+
     poc_idx = profile.index(max(profile))
     poc = mn + (poc_idx + 0.5) * bs
-    total = sum(profile)
+
     target = total * value_area_pct
     cum = profile[poc_idx]
     lo = hi = poc_idx
+
     while cum < target and (lo > 0 or hi < bins - 1):
         lv = profile[lo - 1] if lo > 0 else -1
         hv = profile[hi + 1] if hi < bins - 1 else -1
+
         if hv >= lv:
             hi += 1
             cum += profile[hi]
@@ -1276,16 +1397,19 @@ def compute_vp(candles, bins=50, value_area_pct=0.7):
     val = mn + lo * bs
     vah = mn + (hi + 1) * bs
     avg = total / bins
+
     hvn = [
         {"price": round(mn + (i + 0.5) * bs, 6), "volume": profile[i]}
         for i in range(bins)
         if profile[i] > avg * 1.5
     ]
+
     lvn = [
         {"price": round(mn + (i + 0.5) * bs, 6), "volume": profile[i]}
         for i in range(bins)
         if 0 < profile[i] < avg * 0.3
     ]
+
     hvn.sort(key=lambda x: -x["volume"])
     lvn.sort(key=lambda x: x["volume"])
 
@@ -1431,9 +1555,9 @@ def fetch_all_data(symbol: str):
 
     log(f"🧮 [7/8] محاسبات: CVD / Delta / Depth / VP / Cascade...")
     if trades_available:
-        cvd10s = aggregate_cvd_10s(all_trades)
-        bs1m = aggregate_buy_sell_1m(all_trades)
-        cvd = compute_cvd(all_trades, cvd10s)
+        cvd10s = None
+        bs1m = None
+        cvd = compute_cvd(all_trades)
 
         large = extract_large_trades(
             whale_trades, WHALE_THRESHOLD, 20
@@ -1494,6 +1618,29 @@ def fetch_all_data(symbol: str):
         )
     }
 
+
+    # Refresh high-frequency order-flow data using latest trades.
+    if contract_spec:
+        recent_trades, _, recent_trades_available = fetch_okx_trades(
+            symbol, 100, contract_spec
+        )
+    else:
+        recent_trades = []
+        recent_trades_available = False
+
+    if recent_trades_available:
+        cvd10s = aggregate_cvd_10s(recent_trades)
+        bs1m = aggregate_buy_sell_1m(recent_trades)
+    else:
+        cvd10s = None
+        bs1m = None
+
+    cvd = (
+        compute_cvd(all_trades, cvd10s)
+        if trades_available
+        else None
+    )
+
     premium = None
 
     if isinstance(mark_price, dict):
@@ -1535,6 +1682,13 @@ def fetch_all_data(symbol: str):
     if funding_hist:
         funding_data["history"] = funding_hist
 
+    trade_window = (
+        [all_trades[0]["time"], all_trades[-1]["time"]]
+        if trades_available and all_trades
+        else None
+    )
+
+
     output = {
         "metadata": {
             "symbol": symbol,
@@ -1555,6 +1709,7 @@ def fetch_all_data(symbol: str):
                 "symbol": symbol,
                 "timeframes": timeframe_data,
                 "extras": {
+                    "trade_window": trade_window,
                     "cvd_10s": cvd10s,
                     "buy_sell_1m": bs1m,
                     "large_trades_last": large,
@@ -1747,10 +1902,7 @@ def build_compact_output(full):
     for k, l in [("history_5m", "5m"), ("history_1h", "1h"), ("history_1d", "1d")]:
         if isinstance(oi.get(k), list):
             oi[k] = oi[k][-lim["oi"][l] :]
-    # --- Remove diagnostic-only source from OI current ---
-    oi_current_rec = oi.get("current")
-    if isinstance(oi_current_rec, dict):
-        oi_current_rec.pop("source", None)
+    
     if isinstance(d.get("funding_rate", {}).get("history"), list):
         d["funding_rate"]["history"] = d["funding_rate"]["history"][-lim["funding"] :]
 
