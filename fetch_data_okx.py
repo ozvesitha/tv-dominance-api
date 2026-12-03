@@ -872,6 +872,43 @@ def fetch_okx_ticker(symbol: str):
     )
 
 
+def build_ticker_24h(ticker):
+    """Return validated compact ticker fields; percentage change stays numeric."""
+    if not isinstance(ticker, dict):
+        return None
+
+    result = {}
+    values = {}
+
+    for output_key, source_key in (
+        ("last", "last"),
+        ("high", "high24h"),
+        ("low", "low24h"),
+    ):
+        try:
+            value = float(ticker[source_key])
+            if math.isfinite(value) and value > 0:
+                values[output_key] = value
+                result[output_key] = value
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+
+    try:
+        open_24h = float(ticker["open24h"])
+        last = values.get("last")
+
+        if last is not None and math.isfinite(open_24h) and open_24h > 0:
+            change_pct = ((last - open_24h) / open_24h) * 100
+
+            if math.isfinite(change_pct):
+                result["price_change_pct"] = change_pct
+
+    except (KeyError, TypeError, ValueError, OverflowError):
+        pass
+
+    return result or None
+
+
 def fetch_okx_mark_price(symbol: str):
     okx_symbol = to_okx_symbol(symbol)
     data = safe_fetch(f"{OKX_BASE}/api/v5/public/mark-price?instId={okx_symbol}")
@@ -1551,6 +1588,7 @@ def fetch_all_data(symbol: str):
 
     log(f"📡 [6/8] Ticker / Mark / Index...")
     ticker24h = fetch_okx_ticker(symbol)
+    ticker_24h_data = build_ticker_24h(ticker24h)
     index_price = fetch_okx_index_price(symbol)
 
     log(f"🧮 [7/8] محاسبات: CVD / Delta / Depth / VP / Cascade...")
@@ -1745,20 +1783,7 @@ def fetch_all_data(symbol: str):
                         "top_trader_long_short": {"1h": top_ls_1h, "15m": top_ls_15m},
                         "taker_volume": {"1h": tk_1h, "15m": tk_15m},
                     },
-                    "ticker_24h": (
-                        {
-                            "last": float(ticker24h["last"]),
-                            "price_change_pct": str(
-                                (float(ticker24h["last"]) - float(ticker24h["open24h"]))
-                                / float(ticker24h["open24h"])
-                                * 100
-                            ),
-                            "high": float(ticker24h["high24h"]),
-                            "low": float(ticker24h["low24h"]),
-                        }
-                        if ticker24h
-                        else None
-                    ),
+                    "ticker_24h": ticker_24h_data,
                     "premium_index": premium,
                 },
             },
@@ -1895,6 +1920,9 @@ def build_compact_output(full):
             for lvl in levels_map.values():
                 if isinstance(lvl, dict):
                     lvl.pop("imbalance", None)
+                    # Row counts are not used by signal rules; retain depth notionals.
+                    lvl.pop("bid_levels", None)
+                    lvl.pop("ask_levels", None)
 
     # --- Derivatives truncation ---
     d = ex.get("derivatives", {})
