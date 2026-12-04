@@ -3,7 +3,7 @@
 OKX v6 Futures-only Data Fetcher — نسخه نهایی کامل (v6)
 - فقط فیوچرز (بدون اسپات)
 - ترتیب زمانی صعودی برای همه داده‌ها
-- صفحه‌بندی صحیح کندل‌ها با before/after
+- صفحه‌بندی تاریخچه OKX با after و کنترل پیشرفت Cursor
 - Taker Volume از اندپوینت قرارداد
 - Top Trader L/S جداگانه
 - nextFundingTime از funding-rate
@@ -246,45 +246,131 @@ def _rprice(x):
 def fetch_okx_candles(symbol: str, timeframe: str, custom_limit: int = None):
     okx_symbol = to_okx_symbol(symbol)
     bar_map = {"1m": "1m", "5m": "5m", "15m": "15m", "1h": "1H", "4h": "4H", "1d": "1D"}
+    if timeframe not in bar_map:
+        raise ValueError(f"Unsupported candle timeframe: {timeframe}")
+
     bar = bar_map[timeframe]
     limit = (
         custom_limit if custom_limit is not None else CANDLE_LIMITS.get(timeframe, 200)
     )
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0:
+        raise ValueError("Candle limit must be a positive integer")
 
-    all_candles = []
-    first_url = (
-        f"{OKX_BASE}/api/v5/market/candles?instId={okx_symbol}&bar={bar}&limit=100"
+    # OKX V5 returns candles newest-first. `after` requests older candles;
+    # `before` is for moving toward newer candles and is not used here.
+    page_size = 100
+    url = (
+        f"{OKX_BASE}/api/v5/market/candles?instId={okx_symbol}"
+        f"&bar={bar}&limit={page_size}"
     )
-    res = safe_fetch(first_url)
-    if not res or res.get("code") != "0" or not res.get("data"):
-        return []
+    candles_by_ts = {}
+    seen_page_fingerprints = set()
+    after_ts = None
 
-    all_candles.extend(res["data"])
+    while len(candles_by_ts) < limit:
+        res = safe_fetch(url)
+        if not isinstance(res, dict) or str(res.get("code")) != "0":
+            reason = "API/network failure or non-zero OKX code"
+            log(f"⚠️ Candle pagination failed ({timeframe}): {reason}")
+            raise RuntimeError(f"Incomplete OKX candle history: {reason}")
 
-    while len(all_candles) < limit and res.get("data"):
-        oldest_ts = int(res["data"][-1][0])
-        next_url = f"{OKX_BASE}/api/v5/market/history-candles?instId={okx_symbol}&bar={bar}&limit=100&after={oldest_ts}"
-        res = safe_fetch(next_url)
-        if not res or res.get("code") != "0" or not res.get("data"):
+        rows = res.get("data")
+        if not isinstance(rows, list):
+            reason = "response data is not a list"
+            log(f"⚠️ Candle pagination failed ({timeframe}): {reason}")
+            raise RuntimeError(f"Incomplete OKX candle history: {reason}")
+
+        # An empty, successful page is the only natural end-of-history signal.
+        if not rows:
             break
-        all_candles.extend(res["data"])
+        if len(rows) > page_size:
+            reason = "page contains more rows than the requested limit"
+            log(f"⚠️ Candle pagination failed ({timeframe}): {reason}")
+            raise RuntimeError(f"Incomplete OKX candle history: {reason}")
+
+        page_timestamps = []
+        page_new_count = 0
+        previous_page_ts = None
+
+        for row in rows:
+            if not isinstance(row, (list, tuple)) or len(row) < 9:
+                reason = "malformed candle row"
+                log(f"⚠️ Candle pagination failed ({timeframe}): {reason}")
+                raise RuntimeError(f"Incomplete OKX candle history: {reason}")
+
+            try:
+                ts_ms = int(row[0])
+            except (TypeError, ValueError, OverflowError):
+                reason = "invalid candle timestamp"
+                log(f"⚠️ Candle pagination failed ({timeframe}): {reason}")
+                raise RuntimeError(f"Incomplete OKX candle history: {reason}")
+
+            if ts_ms <= 0:
+                reason = "non-positive candle timestamp"
+                log(f"⚠️ Candle pagination failed ({timeframe}): {reason}")
+                raise RuntimeError(f"Incomplete OKX candle history: {reason}")
+
+            # API order is descending by timestamp (newest first).
+            if previous_page_ts is not None and ts_ms > previous_page_ts:
+                reason = "API candle page is not newest-first"
+                log(f"⚠️ Candle pagination failed ({timeframe}): {reason}")
+                raise RuntimeError(f"Incomplete OKX candle history: {reason}")
+            previous_page_ts = ts_ms
+            page_timestamps.append(ts_ms)
+
+            existing = candles_by_ts.get(ts_ms)
+            if existing is not None:
+                if tuple(map(str, existing)) != tuple(map(str, row)):
+                    reason = "conflicting candle rows share the same timestamp"
+                    log(f"⚠️ Candle pagination failed ({timeframe}): {reason}")
+                    raise RuntimeError(f"Incomplete OKX candle history: {reason}")
+                continue
+
+            candles_by_ts[ts_ms] = row
+            page_new_count += 1
+
+        fingerprint = tuple(page_timestamps)
+        if fingerprint in seen_page_fingerprints:
+            reason = "repeated candle page"
+            log(f"⚠️ Candle pagination failed ({timeframe}): {reason}")
+            raise RuntimeError(f"Incomplete OKX candle history: {reason}")
+        seen_page_fingerprints.add(fingerprint)
+
+        oldest_ts = page_timestamps[-1]
+        if after_ts is not None:
+            if page_timestamps[0] > after_ts:
+                reason = "history-candles returned data newer than the after cursor"
+                log(f"⚠️ Candle pagination failed ({timeframe}): {reason}")
+                raise RuntimeError(f"Incomplete OKX candle history: {reason}")
+            if oldest_ts >= after_ts or page_new_count == 0:
+                reason = "candle cursor did not move to older unique data"
+                log(f"⚠️ Candle pagination failed ({timeframe}): {reason}")
+                raise RuntimeError(f"Incomplete OKX candle history: {reason}")
+
+        if len(candles_by_ts) >= limit:
+            break
+
+        after_ts = oldest_ts
+        url = (
+            f"{OKX_BASE}/api/v5/market/history-candles?instId={okx_symbol}"
+            f"&bar={bar}&limit={page_size}&after={after_ts}"
+        )
         time.sleep(0.2)
 
-    # OKX نزولی برمی‌گرداند → صعودی می‌کنیم (قدیمی‌ترین اول)
-    all_candles = list(reversed(all_candles))
-
+    # Keep exactly the requested number of newest unique candles.
+    selected = sorted(candles_by_ts.items(), key=lambda item: item[0])[-limit:]
     out = []
-    for c in all_candles:
+    for ts_ms, c in selected:
         out.append(
             {
-                "time": to_iso(int(c[0])),
+                "time": to_iso(ts_ms),
                 "open": float(c[1]),
                 "high": float(c[2]),
                 "low": float(c[3]),
                 "close": float(c[4]),
-                "volume": float(c[6]),  # volCcy = حجم به ارز پایه (SOL)
-                "quote_volume": float(c[7]),  # volCcyQuote = حجم به ارز کوتی (USDT)
-                "is_closed": (str(c[8]) == "1") if len(c) > 8 else None,
+                "volume": float(c[6]),  # volCcy = base-asset volume
+                "quote_volume": float(c[7]),  # volCcyQuote = quote-asset volume
+                "is_closed": str(c[8]) == "1",
             }
         )
     return out
@@ -292,103 +378,165 @@ def fetch_okx_candles(symbol: str, timeframe: str, custom_limit: int = None):
 
 # ======================== تریدها ========================
 def fetch_okx_trades(symbol: str, target_limit: int = 50000, contract_spec=None):
-    if not contract_spec:
+    if not isinstance(contract_spec, dict) or not contract_spec:
+        return [], [], False
+    if (
+        not isinstance(target_limit, int)
+        or isinstance(target_limit, bool)
+        or target_limit <= 0
+    ):
         return [], [], False
 
     okx_symbol = to_okx_symbol(symbol)
-    all_trades = []
-    seen_ids = set()
-    after = None
-    fetch_complete = True
-    received_valid_response = False
+    page_size = 100
+    trades_by_id = {}
+    seen_page_fingerprints = set()
+    after_id = None
+    after_id_num = None
+    after_ts = None
 
-    for _ in range(max(1, target_limit // 100)):
-        url = f"{OKX_BASE}/api/v5/market/history-trades?instId={okx_symbol}&limit=100"
+    def unavailable(reason):
+        log(f"⚠️ Trade history incomplete; trade-derived data unavailable: {reason}")
+        return [], [], False
 
-        if after:
-            url += f"&after={after}"
+    while len(trades_by_id) < target_limit:
+        url = (
+            f"{OKX_BASE}/api/v5/market/history-trades"
+            f"?instId={okx_symbol}&limit={page_size}"
+        )
+        if after_id is not None:
+            url += f"&after={after_id}"
 
-        res = safe_fetch(url)
+        try:
+            res = safe_fetch(url)
+        except Exception as exc:
+            return unavailable(f"request exception: {exc}")
 
-        if not res or res.get("code") != "0":
-            fetch_complete = False
-            break
+        if not isinstance(res, dict) or str(res.get("code")) != "0":
+            return unavailable("API/network failure or non-zero OKX code")
 
         rows = res.get("data")
-
         if not isinstance(rows, list):
-            fetch_complete = False
-            break
-
-        received_valid_response = True
-
+            return unavailable("response data is not a list")
         if not rows:
+            # A successful empty page means the available history has ended.
             break
+        if len(rows) > page_size:
+            return unavailable("page contains more rows than the requested limit")
 
-        for t in rows:
+        page_ids = []
+        page_id_numbers = []
+        page_new_count = 0
+        previous_id_num = None
+        previous_ts = None
+
+        for row in rows:
+            if not isinstance(row, dict):
+                return unavailable("malformed trade row")
+
             try:
-                trade_id = t["tradeId"]
-                if trade_id in seen_ids:
+                trade_id = str(row["tradeId"]).strip()
+                trade_id_num = int(trade_id)
+                ts_ms = int(row["ts"])
+                if not trade_id or trade_id_num <= 0 or ts_ms <= 0:
+                    raise ValueError("invalid trade ID or timestamp")
+            except (KeyError, TypeError, ValueError, OverflowError):
+                return unavailable("missing or invalid trade ID/timestamp")
+
+            # OKX history-trades is newest-first; `after` pages toward older IDs.
+            if previous_id_num is not None and trade_id_num > previous_id_num:
+                return unavailable("API trade page is not newest-first by tradeId")
+            if previous_ts is not None and ts_ms > previous_ts:
+                return unavailable("API trade page is not newest-first by timestamp")
+            if after_id_num is not None and trade_id_num > after_id_num:
+                return unavailable("history-trades returned an ID newer than the after cursor")
+
+            previous_id_num = trade_id_num
+            previous_ts = ts_ms
+            page_ids.append(trade_id_num)
+            page_id_numbers.append(trade_id_num)
+
+            try:
+                signature = (
+                    str(row["ts"]),
+                    str(row["px"]),
+                    str(row["sz"]),
+                    str(row["side"]),
+                )
+                existing = trades_by_id.get(trade_id_num)
+                if existing is not None:
+                    if existing["signature"] != signature:
+                        return unavailable("same tradeId returned with conflicting data")
                     continue
 
-                price = float(t["px"])
-                contracts = float(t["sz"])
-
+                price = float(row["px"])
+                contracts = float(row["sz"])
+                side = row["side"]
                 if (
                     not math.isfinite(price)
                     or price <= 0
                     or not math.isfinite(contracts)
                     or contracts <= 0
-                    or t["side"] not in ("buy", "sell")
+                    or side not in ("buy", "sell")
                 ):
-                    continue
+                    return unavailable("invalid trade price, size, or side")
 
-                amount = contracts_to_base_qty(
-                    price, contracts, contract_spec
-                )
-
+                amount = contracts_to_base_qty(price, contracts, contract_spec)
                 if amount is None or not math.isfinite(amount) or amount <= 0:
-                    continue
+                    return unavailable("contract-to-base conversion failed")
 
                 quote = price * amount
-
                 if not math.isfinite(quote) or quote <= 0:
-                    continue
+                    return unavailable("invalid converted trade notional")
 
-                seen_ids.add(trade_id)
-
-                all_trades.append({
-                    "time": to_iso(int(t["ts"])),
-                    "price": price,
-                    "amount": amount,
-                    "quote": quote,
-                    "side": t["side"],
-                })
+                trades_by_id[trade_id_num] = {
+                    "signature": signature,
+                    "sort_key": (ts_ms, trade_id_num),
+                    "trade": {
+                        "time": to_iso(ts_ms),
+                        "price": price,
+                        "amount": amount,
+                        "quote": quote,
+                        "side": side,
+                    },
+                }
+                page_new_count += 1
 
             except (KeyError, TypeError, ValueError, OverflowError):
-                continue
+                return unavailable("malformed trade fields")
 
-        try:
-            after = rows[-1]["tradeId"]
+        fingerprint = tuple(page_ids)
+        if fingerprint in seen_page_fingerprints:
+            return unavailable("repeated full trade page")
+        seen_page_fingerprints.add(fingerprint)
 
-            if not after:
-                raise ValueError("Invalid last trade ID")
+        oldest_id_num = page_id_numbers[-1]
+        oldest_id = str(oldest_id_num)
+        oldest_ts = int(rows[-1]["ts"])
 
-        except (KeyError, TypeError, ValueError):
-            fetch_complete = False
-            break
+        if after_id_num is not None:
+            if page_id_numbers[0] > after_id_num:
+                return unavailable("trade page is newer than its after cursor")
+            if oldest_id_num >= after_id_num or page_new_count == 0:
+                return unavailable("trade cursor did not move to older unique trades")
+            if after_ts is not None and int(rows[0]["ts"]) > after_ts:
+                return unavailable("trade timestamps did not move backward")
 
-        time.sleep(0.1)
+        after_id = oldest_id
+        after_id_num = oldest_id_num
+        after_ts = oldest_ts
 
-    if not received_valid_response or not all_trades:
+        if len(trades_by_id) < target_limit:
+            time.sleep(0.1)
+
+    if not trades_by_id:
         log("⚠️ No valid trade sample; trade-derived data unavailable.")
         return [], [], False
 
-    if not fetch_complete:
-        log("⚠️ Trade history incomplete; trade-derived data unavailable.")
-        return [], [], False
-
-    all_trades.sort(key=lambda x: parse_iso(x["time"]))
+    ordered_records = sorted(
+        trades_by_id.values(), key=lambda item: item["sort_key"]
+    )
+    all_trades = [item["trade"] for item in ordered_records[-target_limit:]]
 
     whales = [
         t for t in all_trades
@@ -396,6 +544,7 @@ def fetch_okx_trades(symbol: str, target_limit: int = 50000, contract_spec=None)
     ]
 
     return all_trades, whales, True
+
 
 # ======================== عمق بازار ========================
 def fetch_okx_orderbook(symbol: str, contract_spec=None):
