@@ -28,6 +28,14 @@ HTTP_SESSION = requests.Session()
 TIMEFRAMES = ["5m", "15m", "1h", "4h", "1d"]
 DOMINANCE_TIMEFRAMES = ["1h", "4h"]
 CANDLE_LIMITS = {"5m": 100, "15m": 200, "1h": 200, "4h": 100, "1d": 60}
+CANDLE_INTERVAL_MS = {
+    "1m": 60_000,
+    "5m": 300_000,
+    "15m": 900_000,
+    "1h": 3_600_000,
+    "4h": 14_400_000,
+    "1d": 86_400_000,
+}
 DOMINANCE_LIMIT = 100
 ORDERBOOK_LIMIT = 400
 OI_5M_LIMIT = 72
@@ -73,6 +81,144 @@ def to_iso(ms: int) -> str:
 
 def parse_iso(s: str) -> int:
     return int(datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp() * 1000)
+
+
+def _parse_okx_timestamp_ms(value):
+    """Parse an OKX millisecond timestamp without silently truncating floats."""
+    if isinstance(value, bool):
+        raise ValueError("Boolean timestamp is invalid")
+
+    if isinstance(value, int):
+        ts_ms = value
+    elif isinstance(value, str):
+        raw = value.strip()
+        if not raw or not raw.isdecimal():
+            raise ValueError("Timestamp must be an integer millisecond value")
+        ts_ms = int(raw)
+    else:
+        raise ValueError("Timestamp must be an integer or digit string")
+
+    if ts_ms <= 0:
+        raise ValueError("Timestamp must be positive")
+
+    return ts_ms
+
+
+def _is_candle_timestamp_aligned(ts_ms: int, timeframe: str) -> bool:
+    """Validate OKX bar boundaries; 1D uses OKX's default UTC+8 session."""
+    interval_ms = CANDLE_INTERVAL_MS.get(timeframe)
+    if interval_ms is None:
+        return False
+
+    if timeframe == "1d":
+        # OKX `1D` candles start at 00:00 UTC+8 = 16:00 UTC.
+        return ts_ms % interval_ms == 16 * 3_600_000
+
+    return ts_ms % interval_ms == 0
+
+
+def _validated_candle_values(candle, require_quote_volume=False):
+    """Return normalized candle values or raise ValueError for invalid data."""
+    if not isinstance(candle, dict):
+        raise ValueError("Candle must be an object")
+
+    try:
+        ts_ms = parse_iso(candle["time"])
+        open_price = float(candle["open"])
+        high = float(candle["high"])
+        low = float(candle["low"])
+        close = float(candle["close"])
+        volume = float(candle["volume"])
+    except (KeyError, TypeError, ValueError, OverflowError, OSError) as exc:
+        raise ValueError(f"Missing or invalid candle field: {exc}") from exc
+
+    if ts_ms <= 0:
+        raise ValueError("Candle timestamp must be positive")
+
+    prices = (open_price, high, low, close)
+    if any(not math.isfinite(value) or value <= 0 for value in prices):
+        raise ValueError("OHLC prices must be finite and positive")
+
+    if high < max(open_price, close) or low > min(open_price, close) or high < low:
+        raise ValueError("OHLC relationship is invalid")
+
+    if not math.isfinite(volume) or volume < 0:
+        raise ValueError("Base volume must be finite and non-negative")
+
+    quote_volume = None
+    if require_quote_volume or "quote_volume" in candle:
+        try:
+            quote_volume = float(candle["quote_volume"])
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"Missing or invalid quote volume: {exc}") from exc
+
+        if not math.isfinite(quote_volume) or quote_volume < 0:
+            raise ValueError("Quote volume must be finite and non-negative")
+
+        if (volume == 0) != (quote_volume == 0):
+            raise ValueError("Base and quote volume zero states are inconsistent")
+
+    return {
+        "time": candle["time"],
+        "ts_ms": ts_ms,
+        "open": open_price,
+        "high": high,
+        "low": low,
+        "close": close,
+        "volume": volume,
+        "quote_volume": quote_volume,
+    }
+
+
+def _validated_candle_series(candles, timeframe, require_quote_volume=False):
+    """Validate every candle and require strict chronological continuity."""
+    if not isinstance(candles, list) or not candles:
+        raise ValueError("Candle series is empty or invalid")
+
+    if timeframe not in CANDLE_INTERVAL_MS:
+        raise ValueError(f"Unsupported candle timeframe: {timeframe}")
+
+    interval_ms = CANDLE_INTERVAL_MS[timeframe]
+    validated = []
+    previous_ts = None
+
+    for candle in candles:
+        item = _validated_candle_values(
+            candle, require_quote_volume=require_quote_volume
+        )
+
+        if not _is_candle_timestamp_aligned(item["ts_ms"], timeframe):
+            raise ValueError(f"Misaligned {timeframe} candle timestamp")
+
+        if previous_ts is not None:
+            if item["ts_ms"] <= previous_ts:
+                raise ValueError("Candle timestamps are not strictly ascending")
+            if item["ts_ms"] - previous_ts != interval_ms:
+                raise ValueError(f"Gap in {timeframe} candle series")
+
+        previous_ts = item["ts_ms"]
+        validated.append(item)
+
+    return validated
+
+
+def _infer_candle_timeframe(candles):
+    """Infer a supported timeframe from the first two chronological candles."""
+    if not isinstance(candles, list) or len(candles) < 2:
+        return None
+
+    try:
+        delta_ms = (
+            parse_iso(candles[1]["time"])
+            - parse_iso(candles[0]["time"])
+        )
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
+        return None
+
+    return next(
+        (tf for tf, interval in CANDLE_INTERVAL_MS.items() if interval == delta_ms),
+        None,
+    )
 
 
 def iter_complete_15m_groups(rows):
@@ -299,7 +445,7 @@ def fetch_okx_candles(symbol: str, timeframe: str, custom_limit: int = None):
                 raise RuntimeError(f"Incomplete OKX candle history: {reason}")
 
             try:
-                ts_ms = int(row[0])
+                ts_ms = _parse_okx_timestamp_ms(row[0])
             except (TypeError, ValueError, OverflowError):
                 reason = "invalid candle timestamp"
                 log(f"⚠️ Candle pagination failed ({timeframe}): {reason}")
@@ -360,19 +506,83 @@ def fetch_okx_candles(symbol: str, timeframe: str, custom_limit: int = None):
     # Keep exactly the requested number of newest unique candles.
     selected = sorted(candles_by_ts.items(), key=lambda item: item[0])[-limit:]
     out = []
+    previous_ts = None
+    interval_ms = CANDLE_INTERVAL_MS[timeframe]
+
     for ts_ms, c in selected:
-        out.append(
-            {
-                "time": to_iso(ts_ms),
-                "open": float(c[1]),
-                "high": float(c[2]),
-                "low": float(c[3]),
-                "close": float(c[4]),
-                "volume": float(c[6]),  # volCcy = base-asset volume
-                "quote_volume": float(c[7]),  # volCcyQuote = quote-asset volume
-                "is_closed": str(c[8]) == "1",
-            }
-        )
+        if not _is_candle_timestamp_aligned(ts_ms, timeframe):
+            raise RuntimeError(
+                f"Invalid {timeframe} candle timestamp boundary: {ts_ms}"
+            )
+
+        if previous_ts is not None and ts_ms - previous_ts != interval_ms:
+            raise RuntimeError(
+                f"Incomplete {timeframe} candle series: timestamp gap detected"
+            )
+
+        try:
+            open_price = float(c[1])
+            high = float(c[2])
+            low = float(c[3])
+            close = float(c[4])
+            volume = float(c[6])  # volCcy = base-asset volume
+            quote_volume = float(c[7])  # volCcyQuote = quote-asset volume
+            confirm = str(c[8]).strip()
+        except (TypeError, ValueError, OverflowError, IndexError) as exc:
+            raise RuntimeError(
+                f"Invalid {timeframe} candle numeric field: {exc}"
+            ) from exc
+
+        if any(
+            not math.isfinite(value) or value <= 0
+            for value in (open_price, high, low, close)
+        ):
+            raise RuntimeError(
+                f"Invalid {timeframe} candle: OHLC must be finite and positive"
+            )
+
+        if high < max(open_price, close) or low > min(open_price, close) or high < low:
+            raise RuntimeError(f"Invalid {timeframe} candle: OHLC relationship")
+
+        if (
+            not math.isfinite(volume)
+            or volume < 0
+            or not math.isfinite(quote_volume)
+            or quote_volume < 0
+        ):
+            raise RuntimeError(
+                f"Invalid {timeframe} candle: volume must be finite and non-negative"
+            )
+
+        if (volume == 0) != (quote_volume == 0):
+            raise RuntimeError(
+                f"Invalid {timeframe} candle: base/quote volume mismatch"
+            )
+
+        if confirm not in ("0", "1"):
+            raise RuntimeError(f"Invalid {timeframe} candle confirm flag")
+
+        try:
+            candle_time = to_iso(ts_ms)
+        except (OverflowError, OSError, ValueError) as exc:
+            raise RuntimeError(
+                f"Invalid {timeframe} candle timestamp: {exc}"
+            ) from exc
+
+        candle = {
+            "time": candle_time,
+            "open": open_price,
+            "high": high,
+            "low": low,
+            "close": close,
+            "volume": volume,
+            "quote_volume": quote_volume,
+            "is_closed": confirm == "1",
+        }
+        _validated_candle_values(candle, require_quote_volume=True)
+        out.append(candle)
+        previous_ts = ts_ms
+
     return out
 
 
@@ -1393,41 +1603,19 @@ def compute_vwap(candles, n):
 
     recent = candles[-n:]
 
-    # Validate chronological continuity (15m = 900,000 ms).
-    timestamps = []
-
-    for c in recent:
-        if not isinstance(c, dict):
-            return None
-
-        try:
-            timestamps.append(parse_iso(c["time"]))
-        except (KeyError, TypeError, ValueError):
-            return None
-
-    if any(
-        timestamps[i] - timestamps[i - 1] != 900_000
-        for i in range(1, len(timestamps))
-    ):
+    try:
+        validated = _validated_candle_series(
+            recent, "15m", require_quote_volume=True
+        )
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
         return None
 
     total_quote_volume = 0.0
     total_base_volume = 0.0
 
-    for c in recent:
-        try:
-            base_volume = float(c["volume"])
-            quote_volume = float(c["quote_volume"])
-        except (KeyError, TypeError, ValueError, OverflowError):
-            return None
-
-        if (
-            not math.isfinite(base_volume)
-            or not math.isfinite(quote_volume)
-            or base_volume < 0
-            or quote_volume < 0
-        ):
-            return None
+    for c in validated:
+        base_volume = c["volume"]
+        quote_volume = c["quote_volume"]
 
         if base_volume == 0:
             if quote_volume != 0:
@@ -1452,16 +1640,44 @@ def compute_vwap(candles, n):
 
 
 def compute_atr(candles, period=14):
-    if not candles or len(candles) < period + 1:
+    if (
+        not isinstance(period, int)
+        or isinstance(period, bool)
+        or period <= 0
+        or not isinstance(candles, list)
+        or len(candles) < period + 1
+    ):
         return None
+
+    # All source bars must be valid and consecutive; never bridge bad candles.
+    timeframe = _infer_candle_timeframe(candles)
+    if timeframe is None:
+        return None
+
+    try:
+        validated = _validated_candle_series(candles, timeframe)
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
+        return None
+
     trs = []
-    for i in range(1, len(candles)):
-        h, l, pc = candles[i]["high"], candles[i]["low"], candles[i - 1]["close"]
-        trs.append(max(h - l, abs(h - pc), abs(l - pc)))
+    for i in range(1, len(validated)):
+        h, l, pc = (
+            validated[i]["high"],
+            validated[i]["low"],
+            validated[i - 1]["close"],
+        )
+        tr = max(h - l, abs(h - pc), abs(l - pc))
+        if not math.isfinite(tr) or tr < 0:
+            return None
+        trs.append(tr)
+
     atr = sum(trs[:period]) / period
     for i in range(period, len(trs)):
         atr = (atr * (period - 1) + trs[i]) / period
-    last_close = candles[-1]["close"]
+    last_close = validated[-1]["close"]
+    if not math.isfinite(atr) or atr < 0:
+        return None
+
     return {
         "atr": round(atr, 8),
         "atr_pct": round(atr / last_close * 100, 4) if last_close > 0 else None,
@@ -1473,15 +1689,28 @@ def compute_pdh_pdl(candles_1d, current_candle=None):
     if not candles_1d:
         return None
 
-    prev = candles_1d[-1]
+    try:
+        validated_daily = _validated_candle_series(candles_1d, "1d")
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
+        return None
+
+    prev = validated_daily[-1]
+    current = None
+    if current_candle is not None:
+        try:
+            current = _validated_candle_values(current_candle)
+            if not _is_candle_timestamp_aligned(current["ts_ms"], "1d"):
+                current = None
+        except (KeyError, TypeError, ValueError, OverflowError, OSError):
+            current = None
 
     return {
         "pdh": prev["high"],
         "pdl": prev["low"],
         "prev_close": prev["close"],
-        "current_day_high": current_candle["high"] if current_candle else None,
-        "current_day_low": current_candle["low"] if current_candle else None,
-        "current_day_open": current_candle["open"] if current_candle else None,
+        "current_day_high": current["high"] if current else None,
+        "current_day_low": current["low"] if current else None,
+        "current_day_open": current["open"] if current else None,
     }
 
 
@@ -1503,35 +1732,19 @@ def compute_vp(candles, bins=50, value_area_pct=0.7):
     ):
         return None
 
-    valid_candles = []
+    timeframe = _infer_candle_timeframe(candles)
+    if timeframe is None:
+        return None
 
-    for c in candles:
-        if not isinstance(c, dict):
-            return None
+    try:
+        validated = _validated_candle_series(candles, timeframe)
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
+        return None
 
-        try:
-            low = float(c["low"])
-            high = float(c["high"])
-            volume = float(c["volume"])
-
-            if (
-                not math.isfinite(low)
-                or not math.isfinite(high)
-                or not math.isfinite(volume)
-                or low <= 0
-                or high < low
-                or volume < 0
-            ):
-                return None
-
-            valid_candles.append({
-                "low": low,
-                "high": high,
-                "volume": volume,
-            })
-
-        except (KeyError, TypeError, ValueError, OverflowError):
-            return None
+    valid_candles = [
+        {"low": c["low"], "high": c["high"], "volume": c["volume"]}
+        for c in validated
+    ]
 
     mn = min(c["low"] for c in valid_candles)
     mx = max(c["high"] for c in valid_candles)
