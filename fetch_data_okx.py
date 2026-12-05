@@ -19,7 +19,6 @@ import json
 import time
 import random
 from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
 from pathlib import Path
 import requests
 import math
@@ -29,14 +28,6 @@ HTTP_SESSION = requests.Session()
 TIMEFRAMES = ["5m", "15m", "1h", "4h", "1d"]
 DOMINANCE_TIMEFRAMES = ["1h", "4h"]
 CANDLE_LIMITS = {"5m": 100, "15m": 200, "1h": 200, "4h": 100, "1d": 60}
-CANDLE_INTERVAL_MS = {
-    "1m": 60_000,
-    "5m": 300_000,
-    "15m": 900_000,
-    "1h": 3_600_000,
-    "4h": 14_400_000,
-    "1d": 86_400_000,
-}
 DOMINANCE_LIMIT = 100
 ORDERBOOK_LIMIT = 400
 OI_5M_LIMIT = 72
@@ -50,18 +41,6 @@ MEGA_WHALE_THRESHOLD = 1000000
 
 EXCHANGE_TIMEOUT = 25
 DOMINANCE_TIMEOUT = 45
-SAFE_FETCH_MAX_RETRIES = 2
-SAFE_FETCH_BASE_BACKOFF = 0.5
-SAFE_FETCH_MAX_WAIT = 8.0
-OKX_TRANSIENT_ERROR_CODES = frozenset({
-    "50001",  # Service temporarily unavailable
-    "50004",  # Endpoint request timeout
-    "50011",  # Rate limit reached
-    "50013",  # System busy
-    "50026",  # Temporary system error
-    "50040",  # Request frequency too high
-})
-RETRYABLE_HTTP_STATUSES = frozenset({408, 425, 429})
 
 DOMINANCE_API_URL = "https://tv-dominance-api.onrender.com/api/dominance"
 DOMINANCE_SYMBOLS = ["CRYPTOCAP:USDT.D"]
@@ -96,144 +75,6 @@ def parse_iso(s: str) -> int:
     return int(datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp() * 1000)
 
 
-def _parse_okx_timestamp_ms(value):
-    """Parse an OKX millisecond timestamp without silently truncating floats."""
-    if isinstance(value, bool):
-        raise ValueError("Boolean timestamp is invalid")
-
-    if isinstance(value, int):
-        ts_ms = value
-    elif isinstance(value, str):
-        raw = value.strip()
-        if not raw or not raw.isdecimal():
-            raise ValueError("Timestamp must be an integer millisecond value")
-        ts_ms = int(raw)
-    else:
-        raise ValueError("Timestamp must be an integer or digit string")
-
-    if ts_ms <= 0:
-        raise ValueError("Timestamp must be positive")
-
-    return ts_ms
-
-
-def _is_candle_timestamp_aligned(ts_ms: int, timeframe: str) -> bool:
-    """Validate OKX bar boundaries; 1D uses OKX's default UTC+8 session."""
-    interval_ms = CANDLE_INTERVAL_MS.get(timeframe)
-    if interval_ms is None:
-        return False
-
-    if timeframe == "1d":
-        # OKX `1D` candles start at 00:00 UTC+8 = 16:00 UTC.
-        return ts_ms % interval_ms == 16 * 3_600_000
-
-    return ts_ms % interval_ms == 0
-
-
-def _validated_candle_values(candle, require_quote_volume=False):
-    """Return normalized candle values or raise ValueError for invalid data."""
-    if not isinstance(candle, dict):
-        raise ValueError("Candle must be an object")
-
-    try:
-        ts_ms = parse_iso(candle["time"])
-        open_price = float(candle["open"])
-        high = float(candle["high"])
-        low = float(candle["low"])
-        close = float(candle["close"])
-        volume = float(candle["volume"])
-    except (KeyError, TypeError, ValueError, OverflowError, OSError) as exc:
-        raise ValueError(f"Missing or invalid candle field: {exc}") from exc
-
-    if ts_ms <= 0:
-        raise ValueError("Candle timestamp must be positive")
-
-    prices = (open_price, high, low, close)
-    if any(not math.isfinite(value) or value <= 0 for value in prices):
-        raise ValueError("OHLC prices must be finite and positive")
-
-    if high < max(open_price, close) or low > min(open_price, close) or high < low:
-        raise ValueError("OHLC relationship is invalid")
-
-    if not math.isfinite(volume) or volume < 0:
-        raise ValueError("Base volume must be finite and non-negative")
-
-    quote_volume = None
-    if require_quote_volume or "quote_volume" in candle:
-        try:
-            quote_volume = float(candle["quote_volume"])
-        except (KeyError, TypeError, ValueError, OverflowError) as exc:
-            raise ValueError(f"Missing or invalid quote volume: {exc}") from exc
-
-        if not math.isfinite(quote_volume) or quote_volume < 0:
-            raise ValueError("Quote volume must be finite and non-negative")
-
-        if (volume == 0) != (quote_volume == 0):
-            raise ValueError("Base and quote volume zero states are inconsistent")
-
-    return {
-        "time": candle["time"],
-        "ts_ms": ts_ms,
-        "open": open_price,
-        "high": high,
-        "low": low,
-        "close": close,
-        "volume": volume,
-        "quote_volume": quote_volume,
-    }
-
-
-def _validated_candle_series(candles, timeframe, require_quote_volume=False):
-    """Validate every candle and require strict chronological continuity."""
-    if not isinstance(candles, list) or not candles:
-        raise ValueError("Candle series is empty or invalid")
-
-    if timeframe not in CANDLE_INTERVAL_MS:
-        raise ValueError(f"Unsupported candle timeframe: {timeframe}")
-
-    interval_ms = CANDLE_INTERVAL_MS[timeframe]
-    validated = []
-    previous_ts = None
-
-    for candle in candles:
-        item = _validated_candle_values(
-            candle, require_quote_volume=require_quote_volume
-        )
-
-        if not _is_candle_timestamp_aligned(item["ts_ms"], timeframe):
-            raise ValueError(f"Misaligned {timeframe} candle timestamp")
-
-        if previous_ts is not None:
-            if item["ts_ms"] <= previous_ts:
-                raise ValueError("Candle timestamps are not strictly ascending")
-            if item["ts_ms"] - previous_ts != interval_ms:
-                raise ValueError(f"Gap in {timeframe} candle series")
-
-        previous_ts = item["ts_ms"]
-        validated.append(item)
-
-    return validated
-
-
-def _infer_candle_timeframe(candles):
-    """Infer a supported timeframe from the first two chronological candles."""
-    if not isinstance(candles, list) or len(candles) < 2:
-        return None
-
-    try:
-        delta_ms = (
-            parse_iso(candles[1]["time"])
-            - parse_iso(candles[0]["time"])
-        )
-    except (KeyError, TypeError, ValueError, OverflowError, OSError):
-        return None
-
-    return next(
-        (tf for tf, interval in CANDLE_INTERVAL_MS.items() if interval == delta_ms),
-        None,
-    )
-
-
 def iter_complete_15m_groups(rows):
     """Group 5m rows by actual 15m boundaries; ignore incomplete buckets."""
     buckets = {}
@@ -261,153 +102,55 @@ def iter_complete_15m_groups(rows):
 
 
 
-def _parse_retry_after(value):
-    """Parse Retry-After as seconds or an HTTP date; cap every wait."""
-    if value is None:
-        return None
-
-    raw = str(value).strip()
-    if not raw:
-        return None
-
-    wait_seconds = None
-
-    try:
-        numeric = float(raw)
-        if math.isfinite(numeric) and numeric >= 0:
-            wait_seconds = numeric
-    except (TypeError, ValueError, OverflowError):
-        pass
-
-    if wait_seconds is None:
-        try:
-            retry_at = parsedate_to_datetime(raw)
-            if retry_at.tzinfo is None:
-                retry_at = retry_at.replace(tzinfo=timezone.utc)
-            wait_seconds = (retry_at - datetime.now(timezone.utc)).total_seconds()
-            if not math.isfinite(wait_seconds):
-                return None
-            wait_seconds = max(0.0, wait_seconds)
-        except (TypeError, ValueError, OverflowError):
-            return None
-
-    return min(wait_seconds, SAFE_FETCH_MAX_WAIT)
-
-
-def _safe_fetch_retry_delay(attempt, retry_after=None):
-    """Bounded exponential backoff with additive jitter and Retry-After."""
-    backoff = min(
-        SAFE_FETCH_MAX_WAIT,
-        SAFE_FETCH_BASE_BACKOFF * (2 ** attempt),
-    )
-    jitter_max = min(0.25, max(0.0, SAFE_FETCH_MAX_WAIT - backoff))
-    jitter = random.uniform(0.0, jitter_max)
-    delay = max(backoff + jitter, retry_after or 0.0)
-    return min(delay, SAFE_FETCH_MAX_WAIT)
-
-
 def safe_fetch(
     url: str,
-    retries: int = SAFE_FETCH_MAX_RETRIES,
-    timeout: int = EXCHANGE_TIMEOUT,
+    retries: int = 2,
+    timeout: int = EXCHANGE_TIMEOUT
 ):
-    """GET JSON safely; retry transient HTTP/OKX/transport failures only."""
-    if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
-        raise ValueError("retries must be a non-negative integer")
-
-    try:
-        timeout_value = float(timeout)
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError("timeout must be a positive finite number") from exc
-
-    if not math.isfinite(timeout_value) or timeout_value <= 0:
-        raise ValueError("timeout must be a positive finite number")
-
     for attempt in range(retries + 1):
         retry_after = None
-        retry_reason = None
 
         try:
-            response = HTTP_SESSION.get(url, timeout=timeout_value)
+            res = HTTP_SESSION.get(url, timeout=timeout)
 
-        except requests.exceptions.SSLError as exc:
-            # Do not retry certificate/trust failures; transient TLS handshakes
-            # remain retryable like other transport interruptions.
-            ssl_message = str(exc).lower()
-            permanent_ssl_markers = (
-                "certificate verify failed",
-                "certificate_verify_failed",
-                "hostname mismatch",
-                "self signed certificate",
-                "unable to get local issuer certificate",
-                "certificate has expired",
-                "certificate is not yet valid",
-            )
-            if any(marker in ssl_message for marker in permanent_ssl_markers):
-                log(f"⚠️ safe_fetch permanent SSL error: {exc}")
+            if res.status_code == 200:
+                try:
+                    return res.json()
+                except ValueError:
+                    pass
+
+            elif res.status_code != 429 and not (
+                500 <= res.status_code < 600
+            ):
                 return None
-            retry_reason = f"transient TLS error: {exc}"
 
-        except (
-            requests.exceptions.Timeout,
-            requests.exceptions.ConnectionError,
-            requests.exceptions.ChunkedEncodingError,
-            requests.exceptions.ContentDecodingError,
-        ) as exc:
-            retry_reason = f"transport error: {exc}"
-
-        except requests.exceptions.RequestException as exc:
-            # Invalid URL/schema/header and redirect errors are not fixed by retry.
-            log(f"⚠️ safe_fetch permanent request error: {exc}")
-            return None
-
-        if retry_reason is None:
-            status = response.status_code
-
-            if status in RETRYABLE_HTTP_STATUSES or 500 <= status < 600:
-                retry_reason = f"retryable HTTP {status}"
-                retry_after = _parse_retry_after(
-                    response.headers.get("Retry-After")
-                    if response.headers is not None
-                    else None
+            try:
+                retry_after = float(
+                    res.headers.get("Retry-After", "")
                 )
 
-            elif not 200 <= status < 300:
-                log(f"⚠️ safe_fetch non-retryable HTTP {status}")
-                return None
+                if (
+                    not math.isfinite(retry_after)
+                    or retry_after < 0
+                ):
+                    retry_after = None
 
-            else:
-                try:
-                    payload = response.json()
-                except ValueError as exc:
-                    retry_reason = f"invalid JSON response: {exc}"
-                else:
-                    if not isinstance(payload, dict):
-                        retry_reason = "JSON root is not an object"
-                    else:
-                        api_code = payload.get("code")
-                        if (
-                            api_code is not None
-                            and str(api_code) != "0"
-                            and str(api_code) in OKX_TRANSIENT_ERROR_CODES
-                        ):
-                            retry_reason = f"transient OKX API code {api_code}"
-                        else:
-                            # Successful OKX payloads and permanent business
-                            # errors are returned unchanged for caller handling.
-                            return payload
+            except (TypeError, ValueError, OverflowError):
+                retry_after = None
+
+        except requests.exceptions.RequestException:
+            pass
 
         if attempt < retries:
-            delay = _safe_fetch_retry_delay(attempt, retry_after)
-            log(
-                f"⚠️ safe_fetch retry {attempt + 1}/{retries} after "
-                f"{delay:.2f}s: {retry_reason}"
-            )
-            time.sleep(delay)
-            continue
+            backoff = min(8.0, 0.5 * (2 ** attempt))
+            jitter = random.uniform(0.0, 0.25)
 
-        log(f"⚠️ safe_fetch exhausted retries: {retry_reason}")
-        return None
+            delay = max(
+                backoff + jitter,
+                retry_after if retry_after is not None else 0.0
+            )
+
+            time.sleep(delay)
 
     return None
 
@@ -556,7 +299,7 @@ def fetch_okx_candles(symbol: str, timeframe: str, custom_limit: int = None):
                 raise RuntimeError(f"Incomplete OKX candle history: {reason}")
 
             try:
-                ts_ms = _parse_okx_timestamp_ms(row[0])
+                ts_ms = int(row[0])
             except (TypeError, ValueError, OverflowError):
                 reason = "invalid candle timestamp"
                 log(f"⚠️ Candle pagination failed ({timeframe}): {reason}")
@@ -617,83 +360,19 @@ def fetch_okx_candles(symbol: str, timeframe: str, custom_limit: int = None):
     # Keep exactly the requested number of newest unique candles.
     selected = sorted(candles_by_ts.items(), key=lambda item: item[0])[-limit:]
     out = []
-    previous_ts = None
-    interval_ms = CANDLE_INTERVAL_MS[timeframe]
-
     for ts_ms, c in selected:
-        if not _is_candle_timestamp_aligned(ts_ms, timeframe):
-            raise RuntimeError(
-                f"Invalid {timeframe} candle timestamp boundary: {ts_ms}"
-            )
-
-        if previous_ts is not None and ts_ms - previous_ts != interval_ms:
-            raise RuntimeError(
-                f"Incomplete {timeframe} candle series: timestamp gap detected"
-            )
-
-        try:
-            open_price = float(c[1])
-            high = float(c[2])
-            low = float(c[3])
-            close = float(c[4])
-            volume = float(c[6])  # volCcy = base-asset volume
-            quote_volume = float(c[7])  # volCcyQuote = quote-asset volume
-            confirm = str(c[8]).strip()
-        except (TypeError, ValueError, OverflowError, IndexError) as exc:
-            raise RuntimeError(
-                f"Invalid {timeframe} candle numeric field: {exc}"
-            ) from exc
-
-        if any(
-            not math.isfinite(value) or value <= 0
-            for value in (open_price, high, low, close)
-        ):
-            raise RuntimeError(
-                f"Invalid {timeframe} candle: OHLC must be finite and positive"
-            )
-
-        if high < max(open_price, close) or low > min(open_price, close) or high < low:
-            raise RuntimeError(f"Invalid {timeframe} candle: OHLC relationship")
-
-        if (
-            not math.isfinite(volume)
-            or volume < 0
-            or not math.isfinite(quote_volume)
-            or quote_volume < 0
-        ):
-            raise RuntimeError(
-                f"Invalid {timeframe} candle: volume must be finite and non-negative"
-            )
-
-        if (volume == 0) != (quote_volume == 0):
-            raise RuntimeError(
-                f"Invalid {timeframe} candle: base/quote volume mismatch"
-            )
-
-        if confirm not in ("0", "1"):
-            raise RuntimeError(f"Invalid {timeframe} candle confirm flag")
-
-        try:
-            candle_time = to_iso(ts_ms)
-        except (OverflowError, OSError, ValueError) as exc:
-            raise RuntimeError(
-                f"Invalid {timeframe} candle timestamp: {exc}"
-            ) from exc
-
-        candle = {
-            "time": candle_time,
-            "open": open_price,
-            "high": high,
-            "low": low,
-            "close": close,
-            "volume": volume,
-            "quote_volume": quote_volume,
-            "is_closed": confirm == "1",
-        }
-        _validated_candle_values(candle, require_quote_volume=True)
-        out.append(candle)
-        previous_ts = ts_ms
-
+        out.append(
+            {
+                "time": to_iso(ts_ms),
+                "open": float(c[1]),
+                "high": float(c[2]),
+                "low": float(c[3]),
+                "close": float(c[4]),
+                "volume": float(c[6]),  # volCcy = base-asset volume
+                "quote_volume": float(c[7]),  # volCcyQuote = quote-asset volume
+                "is_closed": str(c[8]) == "1",
+            }
+        )
     return out
 
 
@@ -868,71 +547,23 @@ def fetch_okx_trades(symbol: str, target_limit: int = 50000, contract_spec=None)
 
 
 # ======================== عمق بازار ========================
-def _normalize_orderbook_levels(levels, side):
-    """Validate OKX price ordering and normalize [price, base_qty] rows."""
-    if side not in ("bid", "ask") or not isinstance(levels, list) or not levels:
-        return None
-
-    normalized = []
-    previous_price = None
-
-    for level in levels:
-        if not isinstance(level, (list, tuple)) or len(level) < 2:
-            return None
-
-        try:
-            price = float(level[0])
-            qty = float(level[1])
-        except (TypeError, ValueError, OverflowError):
-            return None
-
-        if (
-            not math.isfinite(price)
-            or price <= 0
-            or not math.isfinite(qty)
-            or qty <= 0
-            or not math.isfinite(price * qty)
-        ):
-            return None
-
-        if previous_price is not None:
-            if side == "bid" and price >= previous_price:
-                return None
-            if side == "ask" and price <= previous_price:
-                return None
-
-        normalized.append([price, qty])
-        previous_price = price
-
-    return normalized
-
-
 def fetch_okx_orderbook(symbol: str, contract_spec=None):
-    if not isinstance(contract_spec, dict) or not contract_spec:
+    if not contract_spec:
         return None
 
     okx_symbol = to_okx_symbol(symbol)
     url = f"{OKX_BASE}/api/v5/market/books?instId={okx_symbol}&sz={ORDERBOOK_LIMIT}"
     data = safe_fetch(url)
 
-    if not isinstance(data, dict) or str(data.get("code")) != "0":
+    if not data or data.get("code") != "0" or not data.get("data"):
         return None
 
-    rows = data.get("data")
-    if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
-        return None
+    book = data["data"][0]
 
-    book = rows[0]
-
-    def convert_levels(raw_levels):
-        if not isinstance(raw_levels, list) or not raw_levels:
-            return None
-
+    def convert_levels(rows):
         result = []
-        for level in raw_levels:
-            if not isinstance(level, (list, tuple)) or len(level) < 2:
-                return None
 
+        for level in rows:
             try:
                 price = float(level[0])
                 contracts = float(level[1])
@@ -949,35 +580,24 @@ def fetch_okx_orderbook(symbol: str, contract_spec=None):
                     continue
 
                 qty = contracts_to_base_qty(price, contracts, contract_spec)
+
                 if qty is None or not math.isfinite(qty) or qty <= 0:
                     return None
 
                 result.append([price, qty])
 
-            except (TypeError, ValueError, OverflowError):
+            except (IndexError, TypeError, ValueError, OverflowError):
                 return None
 
         return result
 
-    bids = _normalize_orderbook_levels(convert_levels(book.get("bids")), "bid")
-    asks = _normalize_orderbook_levels(convert_levels(book.get("asks")), "ask")
+    bids = convert_levels(book.get("bids", []))
+    asks = convert_levels(book.get("asks", []))
 
     if not bids or not asks:
         return None
 
-    # A REST snapshot must not be crossed. A locked book (equal best prices)
-    # is retained because the analysis prompt explicitly permits ask == bid.
-    if bids[0][0] > asks[0][0]:
-        return None
-
-    # OKX books.ts is a millisecond timestamp. Invalid timestamps do not
-    # invalidate otherwise valid depth; they remain freshness=UNAVAILABLE.
-    try:
-        snapshot_ts_ms = _parse_okx_timestamp_ms(book.get("ts"))
-    except (TypeError, ValueError, OverflowError):
-        snapshot_ts_ms = None
-
-    return {"bids": bids, "asks": asks, "ts": snapshot_ts_ms}
+    return {"bids": bids, "asks": asks, "lastUpdateId": book["ts"]}
 
 
 # ======================== Open Interest (همگام‌سازی کامل واحد) ========================
@@ -1717,86 +1337,44 @@ def summarize_whales(lst):
 
 
 def compute_orderbook_multi(ob, mid):
-    if not isinstance(ob, dict):
+    if not ob or not mid or not ob["bids"] or not ob["asks"]:
         return None
-
-    bids = _normalize_orderbook_levels(ob.get("bids"), "bid")
-    asks = _normalize_orderbook_levels(ob.get("asks"), "ask")
-    if not bids or not asks:
-        return None
-
-    best_bid, best_bid_qty = bids[0]
-    best_ask, best_ask_qty = asks[0]
-    if best_ask < best_bid:
-        return None
-
-    calculated_mid = (best_bid + best_ask) / 2
-    spread = best_ask - best_bid
-    try:
-        supplied_mid = float(mid)
-    except (TypeError, ValueError, OverflowError):
-        return None
-
-    if (
-        not math.isfinite(calculated_mid)
-        or calculated_mid <= 0
-        or not math.isfinite(spread)
-        or spread < 0
-        or not math.isfinite(supplied_mid)
-        or supplied_mid <= 0
-        or not math.isclose(supplied_mid, calculated_mid, rel_tol=1e-12, abs_tol=1e-12)
-    ):
-        return None
-
-    mid = calculated_mid
     levels = [0.001, 0.005, 0.01, 0.02]
     res = {
         "mid_price": mid,
-        "spread": spread,
-        "best_bid": best_bid,
-        "best_ask": best_ask,
-        "best_bid_qty": best_bid_qty,
-        "best_ask_qty": best_ask_qty,
+        "spread": ob["asks"][0][0] - ob["bids"][0][0],
+        "best_bid": ob["bids"][0][0],
+        "best_ask": ob["asks"][0][0],
+        "best_bid_qty": ob["bids"][0][1],
+        "best_ask_qty": ob["asks"][0][1],
         "levels": {},
         "bid_walls": [],
         "ask_walls": [],
     }
-
     for pct in levels:
         up = mid * (1 + pct)
         lo = mid * (1 - pct)
-        bid_rows = [(p, q) for p, q in bids if p >= lo]
-        ask_rows = [(p, q) for p, q in asks if p <= up]
-        bv = sum(p * q for p, q in bid_rows)
-        av = sum(p * q for p, q in ask_rows)
-        if not math.isfinite(bv) or not math.isfinite(av):
-            return None
-
-        gross = bv + av
-        if not math.isfinite(gross):
-            return None
-
+        bv = sum(p * q for p, q in ob["bids"] if p >= lo)
+        av = sum(p * q for p, q in ob["asks"] if p <= up)
+        bl = sum(1 for p, q in ob["bids"] if p >= lo)
+        al = sum(1 for p, q in ob["asks"] if p <= up)
         res["levels"][f"pct_{pct}"] = {
             "bid_value": bv,
             "ask_value": av,
-            "imbalance": bv / gross if gross > 0 else None,
-            "bid_levels": len(bid_rows),
-            "ask_levels": len(ask_rows),
+            "imbalance": bv / (bv + av) if (bv + av) > 0 else None,
+            "bid_levels": bl,
+            "ask_levels": al,
         }
-
-    upper_wall = mid * 1.01
-    lower_wall = mid * 0.99
-    for price, qty in bids:
-        notional = price * qty
-        if price >= lower_wall and notional > 500000:
-            res["bid_walls"].append([price, qty, notional])
-    for price, qty in asks:
-        notional = price * qty
-        if price <= upper_wall and notional > 500000:
-            res["ask_walls"].append([price, qty, notional])
-
-    res["bid_walls"].sort(key=lambda row: -row[2])
-    res["ask_walls"].sort(key=lambda row: -row[2])
+    u1 = mid * 1.01
+    l1 = mid * 0.99
+    for p, q in ob["bids"]:
+        if p >= l1 and p * q > 500000:
+            res["bid_walls"].append([p, q, p * q])
+    for p, q in ob["asks"]:
+        if p <= u1 and p * q > 500000:
+            res["ask_walls"].append([p, q, p * q])
+    res["bid_walls"].sort(key=lambda x: -x[2])
+    res["ask_walls"].sort(key=lambda x: -x[2])
     res["bid_walls"] = res["bid_walls"][:20]
     res["ask_walls"] = res["ask_walls"][:20]
     return res
@@ -1815,19 +1393,41 @@ def compute_vwap(candles, n):
 
     recent = candles[-n:]
 
-    try:
-        validated = _validated_candle_series(
-            recent, "15m", require_quote_volume=True
-        )
-    except (KeyError, TypeError, ValueError, OverflowError, OSError):
+    # Validate chronological continuity (15m = 900,000 ms).
+    timestamps = []
+
+    for c in recent:
+        if not isinstance(c, dict):
+            return None
+
+        try:
+            timestamps.append(parse_iso(c["time"]))
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    if any(
+        timestamps[i] - timestamps[i - 1] != 900_000
+        for i in range(1, len(timestamps))
+    ):
         return None
 
     total_quote_volume = 0.0
     total_base_volume = 0.0
 
-    for c in validated:
-        base_volume = c["volume"]
-        quote_volume = c["quote_volume"]
+    for c in recent:
+        try:
+            base_volume = float(c["volume"])
+            quote_volume = float(c["quote_volume"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return None
+
+        if (
+            not math.isfinite(base_volume)
+            or not math.isfinite(quote_volume)
+            or base_volume < 0
+            or quote_volume < 0
+        ):
+            return None
 
         if base_volume == 0:
             if quote_volume != 0:
@@ -1852,44 +1452,16 @@ def compute_vwap(candles, n):
 
 
 def compute_atr(candles, period=14):
-    if (
-        not isinstance(period, int)
-        or isinstance(period, bool)
-        or period <= 0
-        or not isinstance(candles, list)
-        or len(candles) < period + 1
-    ):
+    if not candles or len(candles) < period + 1:
         return None
-
-    # All source bars must be valid and consecutive; never bridge bad candles.
-    timeframe = _infer_candle_timeframe(candles)
-    if timeframe is None:
-        return None
-
-    try:
-        validated = _validated_candle_series(candles, timeframe)
-    except (KeyError, TypeError, ValueError, OverflowError, OSError):
-        return None
-
     trs = []
-    for i in range(1, len(validated)):
-        h, l, pc = (
-            validated[i]["high"],
-            validated[i]["low"],
-            validated[i - 1]["close"],
-        )
-        tr = max(h - l, abs(h - pc), abs(l - pc))
-        if not math.isfinite(tr) or tr < 0:
-            return None
-        trs.append(tr)
-
+    for i in range(1, len(candles)):
+        h, l, pc = candles[i]["high"], candles[i]["low"], candles[i - 1]["close"]
+        trs.append(max(h - l, abs(h - pc), abs(l - pc)))
     atr = sum(trs[:period]) / period
     for i in range(period, len(trs)):
         atr = (atr * (period - 1) + trs[i]) / period
-    last_close = validated[-1]["close"]
-    if not math.isfinite(atr) or atr < 0:
-        return None
-
+    last_close = candles[-1]["close"]
     return {
         "atr": round(atr, 8),
         "atr_pct": round(atr / last_close * 100, 4) if last_close > 0 else None,
@@ -1901,28 +1473,15 @@ def compute_pdh_pdl(candles_1d, current_candle=None):
     if not candles_1d:
         return None
 
-    try:
-        validated_daily = _validated_candle_series(candles_1d, "1d")
-    except (KeyError, TypeError, ValueError, OverflowError, OSError):
-        return None
-
-    prev = validated_daily[-1]
-    current = None
-    if current_candle is not None:
-        try:
-            current = _validated_candle_values(current_candle)
-            if not _is_candle_timestamp_aligned(current["ts_ms"], "1d"):
-                current = None
-        except (KeyError, TypeError, ValueError, OverflowError, OSError):
-            current = None
+    prev = candles_1d[-1]
 
     return {
         "pdh": prev["high"],
         "pdl": prev["low"],
         "prev_close": prev["close"],
-        "current_day_high": current["high"] if current else None,
-        "current_day_low": current["low"] if current else None,
-        "current_day_open": current["open"] if current else None,
+        "current_day_high": current_candle["high"] if current_candle else None,
+        "current_day_low": current_candle["low"] if current_candle else None,
+        "current_day_open": current_candle["open"] if current_candle else None,
     }
 
 
@@ -1944,19 +1503,35 @@ def compute_vp(candles, bins=50, value_area_pct=0.7):
     ):
         return None
 
-    timeframe = _infer_candle_timeframe(candles)
-    if timeframe is None:
-        return None
+    valid_candles = []
 
-    try:
-        validated = _validated_candle_series(candles, timeframe)
-    except (KeyError, TypeError, ValueError, OverflowError, OSError):
-        return None
+    for c in candles:
+        if not isinstance(c, dict):
+            return None
 
-    valid_candles = [
-        {"low": c["low"], "high": c["high"], "volume": c["volume"]}
-        for c in validated
-    ]
+        try:
+            low = float(c["low"])
+            high = float(c["high"])
+            volume = float(c["volume"])
+
+            if (
+                not math.isfinite(low)
+                or not math.isfinite(high)
+                or not math.isfinite(volume)
+                or low <= 0
+                or high < low
+                or volume < 0
+            ):
+                return None
+
+            valid_candles.append({
+                "low": low,
+                "high": high,
+                "volume": volume,
+            })
+
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return None
 
     mn = min(c["low"] for c in valid_candles)
     mx = max(c["high"] for c in valid_candles)
@@ -2201,13 +1776,12 @@ def fetch_all_data(symbol: str):
     ob_multi = compute_orderbook_multi(orderbook, mid)
     if isinstance(ob_multi, dict) and isinstance(orderbook, dict):
         try:
-            ob_ts_ms = _parse_okx_timestamp_ms(orderbook.get("ts"))
-            # Never stamp a future server snapshot as fresh. Old but valid
-            # snapshots are retained so the prompt can classify them STALE.
-            if ob_ts_ms <= int(time.time() * 1000):
+            ob_ts_ms = int(orderbook["lastUpdateId"])
+
+            if ob_ts_ms > 0:
                 ob_multi["snapshot_time"] = to_iso(ob_ts_ms)
 
-        except (KeyError, TypeError, ValueError, OverflowError, OSError):
+        except (KeyError, TypeError, ValueError, OverflowError):
             pass
     vwap = compute_vwap(timeframe_data["15m"]["candles"], 96)
     atr = {tf: compute_atr(timeframe_data[tf]["candles"], 14) for tf in TIMEFRAMES}
@@ -2333,7 +1907,7 @@ def fetch_all_data(symbol: str):
                         {
                             "bids": orderbook["bids"][:ORDERBOOK_LIMIT],
                             "asks": orderbook["asks"][:ORDERBOOK_LIMIT],
-                            "ts": orderbook["ts"],
+                            "lastUpdateId": orderbook["lastUpdateId"],
                         }
                         if orderbook
                         else None
