@@ -868,23 +868,71 @@ def fetch_okx_trades(symbol: str, target_limit: int = 50000, contract_spec=None)
 
 
 # ======================== عمق بازار ========================
+def _normalize_orderbook_levels(levels, side):
+    """Validate OKX price ordering and normalize [price, base_qty] rows."""
+    if side not in ("bid", "ask") or not isinstance(levels, list) or not levels:
+        return None
+
+    normalized = []
+    previous_price = None
+
+    for level in levels:
+        if not isinstance(level, (list, tuple)) or len(level) < 2:
+            return None
+
+        try:
+            price = float(level[0])
+            qty = float(level[1])
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+        if (
+            not math.isfinite(price)
+            or price <= 0
+            or not math.isfinite(qty)
+            or qty <= 0
+            or not math.isfinite(price * qty)
+        ):
+            return None
+
+        if previous_price is not None:
+            if side == "bid" and price >= previous_price:
+                return None
+            if side == "ask" and price <= previous_price:
+                return None
+
+        normalized.append([price, qty])
+        previous_price = price
+
+    return normalized
+
+
 def fetch_okx_orderbook(symbol: str, contract_spec=None):
-    if not contract_spec:
+    if not isinstance(contract_spec, dict) or not contract_spec:
         return None
 
     okx_symbol = to_okx_symbol(symbol)
     url = f"{OKX_BASE}/api/v5/market/books?instId={okx_symbol}&sz={ORDERBOOK_LIMIT}"
     data = safe_fetch(url)
 
-    if not data or data.get("code") != "0" or not data.get("data"):
+    if not isinstance(data, dict) or str(data.get("code")) != "0":
         return None
 
-    book = data["data"][0]
+    rows = data.get("data")
+    if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
+        return None
 
-    def convert_levels(rows):
+    book = rows[0]
+
+    def convert_levels(raw_levels):
+        if not isinstance(raw_levels, list) or not raw_levels:
+            return None
+
         result = []
+        for level in raw_levels:
+            if not isinstance(level, (list, tuple)) or len(level) < 2:
+                return None
 
-        for level in rows:
             try:
                 price = float(level[0])
                 contracts = float(level[1])
@@ -901,24 +949,35 @@ def fetch_okx_orderbook(symbol: str, contract_spec=None):
                     continue
 
                 qty = contracts_to_base_qty(price, contracts, contract_spec)
-
                 if qty is None or not math.isfinite(qty) or qty <= 0:
                     return None
 
                 result.append([price, qty])
 
-            except (IndexError, TypeError, ValueError, OverflowError):
+            except (TypeError, ValueError, OverflowError):
                 return None
 
         return result
 
-    bids = convert_levels(book.get("bids", []))
-    asks = convert_levels(book.get("asks", []))
+    bids = _normalize_orderbook_levels(convert_levels(book.get("bids")), "bid")
+    asks = _normalize_orderbook_levels(convert_levels(book.get("asks")), "ask")
 
     if not bids or not asks:
         return None
 
-    return {"bids": bids, "asks": asks, "lastUpdateId": book["ts"]}
+    # A REST snapshot must not be crossed. A locked book (equal best prices)
+    # is retained because the analysis prompt explicitly permits ask == bid.
+    if bids[0][0] > asks[0][0]:
+        return None
+
+    # OKX books.ts is a millisecond timestamp. Invalid timestamps do not
+    # invalidate otherwise valid depth; they remain freshness=UNAVAILABLE.
+    try:
+        snapshot_ts_ms = _parse_okx_timestamp_ms(book.get("ts"))
+    except (TypeError, ValueError, OverflowError):
+        snapshot_ts_ms = None
+
+    return {"bids": bids, "asks": asks, "ts": snapshot_ts_ms}
 
 
 # ======================== Open Interest (همگام‌سازی کامل واحد) ========================
@@ -1658,44 +1717,86 @@ def summarize_whales(lst):
 
 
 def compute_orderbook_multi(ob, mid):
-    if not ob or not mid or not ob["bids"] or not ob["asks"]:
+    if not isinstance(ob, dict):
         return None
+
+    bids = _normalize_orderbook_levels(ob.get("bids"), "bid")
+    asks = _normalize_orderbook_levels(ob.get("asks"), "ask")
+    if not bids or not asks:
+        return None
+
+    best_bid, best_bid_qty = bids[0]
+    best_ask, best_ask_qty = asks[0]
+    if best_ask < best_bid:
+        return None
+
+    calculated_mid = (best_bid + best_ask) / 2
+    spread = best_ask - best_bid
+    try:
+        supplied_mid = float(mid)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+    if (
+        not math.isfinite(calculated_mid)
+        or calculated_mid <= 0
+        or not math.isfinite(spread)
+        or spread < 0
+        or not math.isfinite(supplied_mid)
+        or supplied_mid <= 0
+        or not math.isclose(supplied_mid, calculated_mid, rel_tol=1e-12, abs_tol=1e-12)
+    ):
+        return None
+
+    mid = calculated_mid
     levels = [0.001, 0.005, 0.01, 0.02]
     res = {
         "mid_price": mid,
-        "spread": ob["asks"][0][0] - ob["bids"][0][0],
-        "best_bid": ob["bids"][0][0],
-        "best_ask": ob["asks"][0][0],
-        "best_bid_qty": ob["bids"][0][1],
-        "best_ask_qty": ob["asks"][0][1],
+        "spread": spread,
+        "best_bid": best_bid,
+        "best_ask": best_ask,
+        "best_bid_qty": best_bid_qty,
+        "best_ask_qty": best_ask_qty,
         "levels": {},
         "bid_walls": [],
         "ask_walls": [],
     }
+
     for pct in levels:
         up = mid * (1 + pct)
         lo = mid * (1 - pct)
-        bv = sum(p * q for p, q in ob["bids"] if p >= lo)
-        av = sum(p * q for p, q in ob["asks"] if p <= up)
-        bl = sum(1 for p, q in ob["bids"] if p >= lo)
-        al = sum(1 for p, q in ob["asks"] if p <= up)
+        bid_rows = [(p, q) for p, q in bids if p >= lo]
+        ask_rows = [(p, q) for p, q in asks if p <= up]
+        bv = sum(p * q for p, q in bid_rows)
+        av = sum(p * q for p, q in ask_rows)
+        if not math.isfinite(bv) or not math.isfinite(av):
+            return None
+
+        gross = bv + av
+        if not math.isfinite(gross):
+            return None
+
         res["levels"][f"pct_{pct}"] = {
             "bid_value": bv,
             "ask_value": av,
-            "imbalance": bv / (bv + av) if (bv + av) > 0 else None,
-            "bid_levels": bl,
-            "ask_levels": al,
+            "imbalance": bv / gross if gross > 0 else None,
+            "bid_levels": len(bid_rows),
+            "ask_levels": len(ask_rows),
         }
-    u1 = mid * 1.01
-    l1 = mid * 0.99
-    for p, q in ob["bids"]:
-        if p >= l1 and p * q > 500000:
-            res["bid_walls"].append([p, q, p * q])
-    for p, q in ob["asks"]:
-        if p <= u1 and p * q > 500000:
-            res["ask_walls"].append([p, q, p * q])
-    res["bid_walls"].sort(key=lambda x: -x[2])
-    res["ask_walls"].sort(key=lambda x: -x[2])
+
+    upper_wall = mid * 1.01
+    lower_wall = mid * 0.99
+    for price, qty in bids:
+        notional = price * qty
+        if price >= lower_wall and notional > 500000:
+            res["bid_walls"].append([price, qty, notional])
+    for price, qty in asks:
+        notional = price * qty
+        if price <= upper_wall and notional > 500000:
+            res["ask_walls"].append([price, qty, notional])
+
+    res["bid_walls"].sort(key=lambda row: -row[2])
+    res["ask_walls"].sort(key=lambda row: -row[2])
     res["bid_walls"] = res["bid_walls"][:20]
     res["ask_walls"] = res["ask_walls"][:20]
     return res
@@ -2100,12 +2201,13 @@ def fetch_all_data(symbol: str):
     ob_multi = compute_orderbook_multi(orderbook, mid)
     if isinstance(ob_multi, dict) and isinstance(orderbook, dict):
         try:
-            ob_ts_ms = int(orderbook["lastUpdateId"])
-
-            if ob_ts_ms > 0:
+            ob_ts_ms = _parse_okx_timestamp_ms(orderbook.get("ts"))
+            # Never stamp a future server snapshot as fresh. Old but valid
+            # snapshots are retained so the prompt can classify them STALE.
+            if ob_ts_ms <= int(time.time() * 1000):
                 ob_multi["snapshot_time"] = to_iso(ob_ts_ms)
 
-        except (KeyError, TypeError, ValueError, OverflowError):
+        except (KeyError, TypeError, ValueError, OverflowError, OSError):
             pass
     vwap = compute_vwap(timeframe_data["15m"]["candles"], 96)
     atr = {tf: compute_atr(timeframe_data[tf]["candles"], 14) for tf in TIMEFRAMES}
@@ -2231,7 +2333,7 @@ def fetch_all_data(symbol: str):
                         {
                             "bids": orderbook["bids"][:ORDERBOOK_LIMIT],
                             "asks": orderbook["asks"][:ORDERBOOK_LIMIT],
-                            "lastUpdateId": orderbook["lastUpdateId"],
+                            "ts": orderbook["ts"],
                         }
                         if orderbook
                         else None
