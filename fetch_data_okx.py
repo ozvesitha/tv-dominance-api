@@ -19,6 +19,7 @@ import json
 import time
 import random
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 import requests
 import math
@@ -49,6 +50,18 @@ MEGA_WHALE_THRESHOLD = 1000000
 
 EXCHANGE_TIMEOUT = 25
 DOMINANCE_TIMEOUT = 45
+SAFE_FETCH_MAX_RETRIES = 2
+SAFE_FETCH_BASE_BACKOFF = 0.5
+SAFE_FETCH_MAX_WAIT = 8.0
+OKX_TRANSIENT_ERROR_CODES = frozenset({
+    "50001",  # Service temporarily unavailable
+    "50004",  # Endpoint request timeout
+    "50011",  # Rate limit reached
+    "50013",  # System busy
+    "50026",  # Temporary system error
+    "50040",  # Request frequency too high
+})
+RETRYABLE_HTTP_STATUSES = frozenset({408, 425, 429})
 
 DOMINANCE_API_URL = "https://tv-dominance-api.onrender.com/api/dominance"
 DOMINANCE_SYMBOLS = ["CRYPTOCAP:USDT.D"]
@@ -248,55 +261,153 @@ def iter_complete_15m_groups(rows):
 
 
 
+def _parse_retry_after(value):
+    """Parse Retry-After as seconds or an HTTP date; cap every wait."""
+    if value is None:
+        return None
+
+    raw = str(value).strip()
+    if not raw:
+        return None
+
+    wait_seconds = None
+
+    try:
+        numeric = float(raw)
+        if math.isfinite(numeric) and numeric >= 0:
+            wait_seconds = numeric
+    except (TypeError, ValueError, OverflowError):
+        pass
+
+    if wait_seconds is None:
+        try:
+            retry_at = parsedate_to_datetime(raw)
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            wait_seconds = (retry_at - datetime.now(timezone.utc)).total_seconds()
+            if not math.isfinite(wait_seconds):
+                return None
+            wait_seconds = max(0.0, wait_seconds)
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+    return min(wait_seconds, SAFE_FETCH_MAX_WAIT)
+
+
+def _safe_fetch_retry_delay(attempt, retry_after=None):
+    """Bounded exponential backoff with additive jitter and Retry-After."""
+    backoff = min(
+        SAFE_FETCH_MAX_WAIT,
+        SAFE_FETCH_BASE_BACKOFF * (2 ** attempt),
+    )
+    jitter_max = min(0.25, max(0.0, SAFE_FETCH_MAX_WAIT - backoff))
+    jitter = random.uniform(0.0, jitter_max)
+    delay = max(backoff + jitter, retry_after or 0.0)
+    return min(delay, SAFE_FETCH_MAX_WAIT)
+
+
 def safe_fetch(
     url: str,
-    retries: int = 2,
-    timeout: int = EXCHANGE_TIMEOUT
+    retries: int = SAFE_FETCH_MAX_RETRIES,
+    timeout: int = EXCHANGE_TIMEOUT,
 ):
+    """GET JSON safely; retry transient HTTP/OKX/transport failures only."""
+    if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
+        raise ValueError("retries must be a non-negative integer")
+
+    try:
+        timeout_value = float(timeout)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("timeout must be a positive finite number") from exc
+
+    if not math.isfinite(timeout_value) or timeout_value <= 0:
+        raise ValueError("timeout must be a positive finite number")
+
     for attempt in range(retries + 1):
         retry_after = None
+        retry_reason = None
 
         try:
-            res = HTTP_SESSION.get(url, timeout=timeout)
+            response = HTTP_SESSION.get(url, timeout=timeout_value)
 
-            if res.status_code == 200:
-                try:
-                    return res.json()
-                except ValueError:
-                    pass
-
-            elif res.status_code != 429 and not (
-                500 <= res.status_code < 600
-            ):
+        except requests.exceptions.SSLError as exc:
+            # Do not retry certificate/trust failures; transient TLS handshakes
+            # remain retryable like other transport interruptions.
+            ssl_message = str(exc).lower()
+            permanent_ssl_markers = (
+                "certificate verify failed",
+                "certificate_verify_failed",
+                "hostname mismatch",
+                "self signed certificate",
+                "unable to get local issuer certificate",
+                "certificate has expired",
+                "certificate is not yet valid",
+            )
+            if any(marker in ssl_message for marker in permanent_ssl_markers):
+                log(f"⚠️ safe_fetch permanent SSL error: {exc}")
                 return None
+            retry_reason = f"transient TLS error: {exc}"
 
-            try:
-                retry_after = float(
-                    res.headers.get("Retry-After", "")
+        except (
+            requests.exceptions.Timeout,
+            requests.exceptions.ConnectionError,
+            requests.exceptions.ChunkedEncodingError,
+            requests.exceptions.ContentDecodingError,
+        ) as exc:
+            retry_reason = f"transport error: {exc}"
+
+        except requests.exceptions.RequestException as exc:
+            # Invalid URL/schema/header and redirect errors are not fixed by retry.
+            log(f"⚠️ safe_fetch permanent request error: {exc}")
+            return None
+
+        if retry_reason is None:
+            status = response.status_code
+
+            if status in RETRYABLE_HTTP_STATUSES or 500 <= status < 600:
+                retry_reason = f"retryable HTTP {status}"
+                retry_after = _parse_retry_after(
+                    response.headers.get("Retry-After")
+                    if response.headers is not None
+                    else None
                 )
 
-                if (
-                    not math.isfinite(retry_after)
-                    or retry_after < 0
-                ):
-                    retry_after = None
+            elif not 200 <= status < 300:
+                log(f"⚠️ safe_fetch non-retryable HTTP {status}")
+                return None
 
-            except (TypeError, ValueError, OverflowError):
-                retry_after = None
-
-        except requests.exceptions.RequestException:
-            pass
+            else:
+                try:
+                    payload = response.json()
+                except ValueError as exc:
+                    retry_reason = f"invalid JSON response: {exc}"
+                else:
+                    if not isinstance(payload, dict):
+                        retry_reason = "JSON root is not an object"
+                    else:
+                        api_code = payload.get("code")
+                        if (
+                            api_code is not None
+                            and str(api_code) != "0"
+                            and str(api_code) in OKX_TRANSIENT_ERROR_CODES
+                        ):
+                            retry_reason = f"transient OKX API code {api_code}"
+                        else:
+                            # Successful OKX payloads and permanent business
+                            # errors are returned unchanged for caller handling.
+                            return payload
 
         if attempt < retries:
-            backoff = min(8.0, 0.5 * (2 ** attempt))
-            jitter = random.uniform(0.0, 0.25)
-
-            delay = max(
-                backoff + jitter,
-                retry_after if retry_after is not None else 0.0
+            delay = _safe_fetch_retry_delay(attempt, retry_after)
+            log(
+                f"⚠️ safe_fetch retry {attempt + 1}/{retries} after "
+                f"{delay:.2f}s: {retry_reason}"
             )
-
             time.sleep(delay)
+            continue
+
+        log(f"⚠️ safe_fetch exhausted retries: {retry_reason}")
+        return None
 
     return None
 
