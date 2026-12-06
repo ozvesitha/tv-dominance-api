@@ -1,6 +1,6 @@
 Flask==2.3.3
 flask-cors==4.0.0
-git+https://github.com/rongardF/tvdatafeed.git
+tvdatafeed-enhanced
 pandas
 gunicorn
 requests==2.31.0
