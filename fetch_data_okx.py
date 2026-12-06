@@ -813,8 +813,10 @@ def fetch_okx_trades(symbol: str, target_limit: int = 50000, contract_spec=None)
             try:
                 trade_id = str(row["tradeId"]).strip()
                 trade_id_num = int(trade_id)
-                ts_ms = int(row["ts"])
-                if not trade_id or trade_id_num <= 0 or ts_ms <= 0:
+                # Trade timestamps must be exact integer milliseconds. Do not
+                # let int() silently truncate floats or convert booleans.
+                ts_ms = _parse_okx_timestamp_ms(row["ts"])
+                if not trade_id or trade_id_num <= 0:
                     raise ValueError("invalid trade ID or timestamp")
             except (KeyError, TypeError, ValueError, OverflowError):
                 return unavailable("missing or invalid trade ID/timestamp")
