@@ -418,37 +418,72 @@ def to_okx_symbol(symbol: str) -> str:
 
 
 def fetch_okx_contract_spec(symbol: str):
+    """Fetch and verify the exact active linear USDT-settled OKX SWAP."""
     inst_id = to_okx_symbol(symbol)
+
+    try:
+        base, quote, instrument_type = inst_id.split("-")
+    except (AttributeError, ValueError):
+        log("⚠️ Invalid OKX instrument ID; contract spec unavailable.")
+        return None
+
+    if instrument_type != "SWAP" or quote != "USDT" or not base:
+        log(f"⚠️ Unsupported contract for this USDT-SWAP fetcher: {inst_id}")
+        return None
+
     url = f"{OKX_BASE}/api/v5/public/instruments?instType=SWAP&instId={inst_id}"
     data = safe_fetch(url)
 
-    if not data or data.get("code") != "0" or not data.get("data"):
+    if not isinstance(data, dict) or str(data.get("code")) != "0":
+        return None
+
+    rows = data.get("data")
+    # instId is a single-instrument query: ambiguous/empty results are unusable.
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
         return None
 
     try:
-        d = data["data"][0]
-        ct_val = float(d["ctVal"])
-        if not d.get("ctMult"):
+        d = rows[0]
+
+        # Bind the returned metadata to the exact requested instrument and
+        # ensure it is a currently tradable linear, USDT-settled SWAP.
+        if (
+            str(d.get("instId", "")).upper() != inst_id
+            or str(d.get("instType", "")).upper() != "SWAP"
+            or str(d.get("state", "")).lower() != "live"
+            or str(d.get("ctType", "")).lower() != "linear"
+            or str(d.get("settleCcy", "")).upper() != quote
+        ):
             return None
-        ct_mult = float(d["ctMult"])
-        val_ccy = str(d["ctValCcy"]).upper()
-        base, quote, _ = inst_id.split("-")
+
+        raw_ct_val = d.get("ctVal")
+        raw_ct_mult = d.get("ctMult")
+        if isinstance(raw_ct_val, bool) or isinstance(raw_ct_mult, bool):
+            return None
+
+        ct_val = float(raw_ct_val)
+        ct_mult = float(raw_ct_mult)
+        val_ccy = str(d.get("ctValCcy", "")).strip().upper()
 
         if (
             not math.isfinite(ct_val)
             or ct_val <= 0
             or not math.isfinite(ct_mult)
             or ct_mult <= 0
-            or val_ccy not in (base.upper(), quote.upper())
+            or val_ccy not in (base, quote)
         ):
             return None
 
         return {
+            "inst_id": inst_id,
+            "inst_type": "SWAP",
+            "ct_type": "linear",
+            "settle_ccy": quote,
             "ct_val": ct_val,
             "ct_mult": ct_mult,
             "val_ccy": val_ccy,
-            "base": base.upper(),
-            "quote": quote.upper(),
+            "base": base,
+            "quote": quote,
         }
 
     except (KeyError, TypeError, ValueError, OverflowError):
@@ -456,6 +491,7 @@ def fetch_okx_contract_spec(symbol: str):
 
 
 def contracts_to_base_qty(price, contracts, spec):
+    """Convert OKX contract sz to base quantity using verified contract metadata."""
     try:
         price = float(price)
         contracts = float(contracts)
@@ -469,18 +505,37 @@ def contracts_to_base_qty(price, contracts, spec):
         ):
             return None
 
-        value = contracts * spec["ct_val"] * spec["ct_mult"]
+        ct_val = float(spec["ct_val"])
+        ct_mult = float(spec["ct_mult"])
+        val_ccy = str(spec["val_ccy"]).upper()
+        base = str(spec["base"]).upper()
+        quote = str(spec["quote"]).upper()
 
-        if spec["val_ccy"] == spec["base"]:
-            return value
+        if (
+            not math.isfinite(ct_val)
+            or ct_val <= 0
+            or not math.isfinite(ct_mult)
+            or ct_mult <= 0
+            or val_ccy not in (base, quote)
+        ):
+            return None
 
-        if spec["val_ccy"] == spec["quote"]:
-            return value / price
+        contract_value = contracts * ct_val * ct_mult
+        if not math.isfinite(contract_value) or contract_value < 0:
+            return None
+
+        if val_ccy == base:
+            base_qty = contract_value
+        else:
+            base_qty = contract_value / price
+
+        if not math.isfinite(base_qty) or base_qty < 0:
+            return None
+
+        return base_qty
 
     except (KeyError, TypeError, ValueError, OverflowError):
         return None
-
-    return None
 
 
 def _rprice(x):
