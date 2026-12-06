@@ -16,6 +16,7 @@ OKX v6 Futures-only Data Fetcher — نسخه نهایی کامل (v6)
 import os
 import sys
 import json
+import copy
 import time
 import random
 from datetime import datetime, timezone
@@ -2533,34 +2534,187 @@ def fetch_all_data(symbol: str):
     }
     return output
 
-def strip_none_fields(value):
+_JSON_DROP = object()
+
+
+def _is_non_finite_json_number(value):
+    """Return True only for non-finite float values; preserve bool and real zero."""
+    return isinstance(value, float) and not math.isfinite(value)
+
+
+def strip_none_fields(value, stats=None):
+    """Remove missing/non-finite values without corrupting positional arrays."""
+    if stats is None:
+        stats = {}
+
+    if value is None:
+        stats["none_removed"] = stats.get("none_removed", 0) + 1
+        return _JSON_DROP
+
+    if _is_non_finite_json_number(value):
+        stats["non_finite_removed"] = stats.get("non_finite_removed", 0) + 1
+        return _JSON_DROP
+
     if isinstance(value, dict):
         cleaned = {}
 
         for key, item in value.items():
-            if item is None:
+            item = strip_none_fields(item, stats)
+            if item is _JSON_DROP:
                 continue
-
-            item = strip_none_fields(item)
-
             if isinstance(item, dict) and not item:
                 continue
-
             cleaned[key] = item
 
         return cleaned
 
     if isinstance(value, list):
-        return [
-            strip_none_fields(item)
-            for item in value
-            if item is not None
-        ]
+        # A scalar list can represent positional data. If one element is missing
+        # or non-finite, drop the whole list instead of shifting its positions.
+        if all(not isinstance(item, (dict, list)) for item in value) and any(
+            item is None or _is_non_finite_json_number(item) for item in value
+        ):
+            missing_count = sum(item is None for item in value)
+            non_finite_count = sum(
+                _is_non_finite_json_number(item) for item in value
+            )
+            stats["none_removed"] = stats.get("none_removed", 0) + missing_count
+            stats["non_finite_removed"] = (
+                stats.get("non_finite_removed", 0) + non_finite_count
+            )
+            stats["invalid_scalar_lists_removed"] = (
+                stats.get("invalid_scalar_lists_removed", 0) + 1
+            )
+            return _JSON_DROP
+
+        cleaned = []
+        for item in value:
+            item_clean = strip_none_fields(item, stats)
+            if item_clean is _JSON_DROP:
+                continue
+            if isinstance(item, dict) and not item_clean:
+                stats["empty_records_removed"] = (
+                    stats.get("empty_records_removed", 0) + 1
+                )
+                continue
+            cleaned.append(item_clean)
+
+        return cleaned
 
     return value
 
+
+def _reject_json_constant(value):
+    """Reject non-standard JSON constants such as NaN and Infinity."""
+    raise ValueError(f"Non-standard JSON numeric constant: {value}")
+
+
+def _assert_no_null_or_non_finite(value, path="$"):
+    """Fail closed if null or a non-finite number remains before serialization."""
+    if value is None:
+        raise ValueError(f"Unexpected null value at {path}")
+
+    if _is_non_finite_json_number(value):
+        raise ValueError(f"Non-finite number at {path}")
+
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _assert_no_null_or_non_finite(item, f"{path}.{key}")
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            _assert_no_null_or_non_finite(item, f"{path}[{index}]")
+
+
+def _validate_compact_structure(payload):
+    """Validate the required compact JSON envelope consumed by prompt C9."""
+    if not isinstance(payload, dict):
+        raise ValueError("Compact JSON root must be an object")
+
+    metadata = payload.get("metadata")
+    data = payload.get("data")
+    if not isinstance(metadata, dict) or not isinstance(data, dict):
+        raise ValueError("Compact JSON requires metadata and data objects")
+
+    symbol = metadata.get("symbol")
+    timestamp = metadata.get("timestamp")
+    exchange = metadata.get("exchange")
+    if not isinstance(symbol, str) or not symbol.strip():
+        raise ValueError("metadata.symbol is missing or invalid")
+    if not isinstance(exchange, str) or not exchange.strip():
+        raise ValueError("metadata.exchange is missing or invalid")
+    if not isinstance(timestamp, str) or not timestamp.strip():
+        raise ValueError("metadata.timestamp is missing or invalid")
+    try:
+        parse_iso(timestamp)
+    except (TypeError, ValueError, OverflowError, OSError) as exc:
+        raise ValueError("metadata.timestamp is not a valid ISO timestamp") from exc
+
+    if metadata.get("compact") is not True:
+        raise ValueError("metadata.compact must be true")
+    if metadata.get("timeframes") != TIMEFRAMES:
+        raise ValueError("metadata.timeframes does not match configured timeframes")
+
+    coin = data.get("coin")
+    dominance = data.get("dominance")
+    if not isinstance(coin, dict) or not isinstance(dominance, dict):
+        raise ValueError("data.coin and data.dominance must be objects")
+    if coin.get("symbol") != symbol:
+        raise ValueError("metadata.symbol and data.coin.symbol do not match")
+
+    timeframes = coin.get("timeframes")
+    if not isinstance(timeframes, dict):
+        raise ValueError("data.coin.timeframes must be an object")
+
+    for timeframe in TIMEFRAMES:
+        timeframe_data = timeframes.get(timeframe)
+        if not isinstance(timeframe_data, dict):
+            raise ValueError(f"Missing timeframe object: {timeframe}")
+        candles = timeframe_data.get("candles")
+        if not isinstance(candles, list):
+            raise ValueError(f"{timeframe}.candles must be an array")
+
+        # Empty arrays explicitly represent unavailable candle history.
+        if candles:
+            try:
+                _validated_candle_series(candles, timeframe)
+            except (KeyError, TypeError, ValueError, OverflowError, OSError) as exc:
+                raise ValueError(
+                    f"Invalid compact candle series for {timeframe}: {exc}"
+                ) from exc
+
+    extras = coin.get("extras")
+    if extras is not None and not isinstance(extras, dict):
+        raise ValueError("data.coin.extras must be an object when present")
+
+    return True
+
+
+def serialize_compact_output(compact_data):
+    """Serialize and round-trip validate strict standard JSON before saving."""
+    _validate_compact_structure(compact_data)
+    _assert_no_null_or_non_finite(compact_data)
+
+    try:
+        serialized = json.dumps(
+            compact_data,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"Compact output is not strict-JSON serializable: {exc}") from exc
+
+    try:
+        parsed = json.loads(serialized, parse_constant=_reject_json_constant)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Serialized compact JSON failed strict parsing: {exc}") from exc
+
+    _validate_compact_structure(parsed)
+    _assert_no_null_or_non_finite(parsed)
+    return serialized
+
 def build_compact_output(full):
-    out = json.loads(json.dumps(full))
+    out = copy.deepcopy(full)
     lim = COMPACT_LIMITS
 
     # --- Candles: truncate, drop always-zero fields, round ---
@@ -2875,7 +3029,40 @@ def build_compact_output(full):
         ]
 
     out["metadata"]["compact"] = True
-    out = strip_none_fields(out)
+    cleanup_stats = {}
+    out = strip_none_fields(out, cleanup_stats)
+    if out is _JSON_DROP or not isinstance(out, dict):
+        raise ValueError("Compact output became invalid during JSON cleanup")
+
+    if any(cleanup_stats.values()):
+        log(
+            "⚠️ JSON cleanup: "
+            f"null={cleanup_stats.get('none_removed', 0)}, "
+            f"non_finite={cleanup_stats.get('non_finite_removed', 0)}, "
+            f"invalid_scalar_lists={cleanup_stats.get('invalid_scalar_lists_removed', 0)}, "
+            f"empty_records={cleanup_stats.get('empty_records_removed', 0)}"
+        )
+
+    # A candle row missing any required OHLCV field invalidates that entire TF
+    # series: retaining a discontinuous subset could mislead downstream analysis.
+    coin_timeframes = out.get("data", {}).get("coin", {}).get("timeframes", {})
+    for timeframe in TIMEFRAMES:
+        timeframe_data = coin_timeframes.get(timeframe)
+        candles = timeframe_data.get("candles") if isinstance(timeframe_data, dict) else None
+        if not isinstance(candles, list):
+            raise ValueError(f"Missing compact candle array for {timeframe}")
+        if candles:
+            try:
+                _validated_candle_series(candles, timeframe)
+            except (KeyError, TypeError, ValueError, OverflowError, OSError) as exc:
+                timeframe_data["candles"] = []
+                log(
+                    f"⚠️ Final JSON validation: {timeframe} candle series "
+                    f"marked UNAVAILABLE: {type(exc).__name__}: {exc}"
+                )
+
+    _validate_compact_structure(out)
+    _assert_no_null_or_non_finite(out)
     return out
 
 
@@ -2885,10 +3072,34 @@ if __name__ == "__main__":
     try:
         full_data = fetch_all_data(symbol)
         compact_data = build_compact_output(full_data)
+        serialized_json = serialize_compact_output(compact_data)
+
         OUTPUT_DIR.mkdir(exist_ok=True)
         out_path = OUTPUT_DIR / f"{symbol}.json"
-        with open(out_path, "w", encoding="utf-8") as f:
-            json.dump(compact_data, f, ensure_ascii=False, separators=(",", ":"))
+        temp_path = out_path.with_name(out_path.name + ".tmp")
+
+        try:
+            with open(temp_path, "w", encoding="utf-8", newline="") as f:
+                f.write(serialized_json)
+                f.flush()
+                os.fsync(f.fileno())
+
+            # Validate the exact temporary file before replacing the last good output.
+            with open(temp_path, "r", encoding="utf-8") as f:
+                saved_data = json.load(f, parse_constant=_reject_json_constant)
+            _validate_compact_structure(saved_data)
+            _assert_no_null_or_non_finite(saved_data)
+
+            os.replace(temp_path, out_path)
+
+        except Exception:
+            try:
+                if temp_path.exists():
+                    temp_path.unlink()
+            except OSError:
+                pass
+            raise
+
         size_kb = out_path.stat().st_size / 1024
         log(f"\n✅ ذخیره شد: {out_path} ({size_kb:.1f} KB)")
         log(
