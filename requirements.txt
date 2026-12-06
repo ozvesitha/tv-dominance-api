@@ -3,4 +3,4 @@ flask-cors==4.0.0
 tvdatafeed-enhanced
 pandas
 gunicorn
-requests==2.31.0
+requests>=2.32.0
