@@ -4,3 +4,4 @@ tvdatafeed-enhanced
 pandas
 gunicorn
 requests>=2.32.0
+websocket-client
