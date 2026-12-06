@@ -87,6 +87,37 @@ def log(msg: str):
     print(msg, flush=True)
 
 
+def collect_endpoint(label, fetcher, *args, default=None, critical=False):
+    """Isolate one endpoint failure and preserve its unavailable state."""
+    severity = "CRITICAL" if critical else "OPTIONAL"
+
+    try:
+        result = fetcher(*args)
+    except Exception as exc:
+        log(
+            f"⚠️ {severity} data source failed: {label}; "
+            f"marked UNAVAILABLE: {type(exc).__name__}: {exc}"
+        )
+        return default
+
+    unavailable = (
+        result is None
+        or (isinstance(result, list) and not result)
+        or (
+            isinstance(result, tuple)
+            and len(result) == 3
+            and result[2] is False
+        )
+    )
+    if unavailable:
+        log(
+            f"⚠️ {severity} data source returned no usable data: {label}; "
+            "marked UNAVAILABLE (no zero substituted)."
+        )
+
+    return result
+
+
 def to_iso(ms: int) -> str:
     dt = datetime.fromtimestamp(ms / 1000, tz=timezone.utc)
     return f"{dt.strftime('%Y-%m-%dT%H:%M:%S')}.{ms % 1000:03d}Z"
@@ -813,10 +844,8 @@ def fetch_okx_trades(symbol: str, target_limit: int = 50000, contract_spec=None)
             try:
                 trade_id = str(row["tradeId"]).strip()
                 trade_id_num = int(trade_id)
-                # Trade timestamps must be exact integer milliseconds. Do not
-                # let int() silently truncate floats or convert booleans.
-                ts_ms = _parse_okx_timestamp_ms(row["ts"])
-                if not trade_id or trade_id_num <= 0:
+                ts_ms = int(row["ts"])
+                if not trade_id or trade_id_num <= 0 or ts_ms <= 0:
                     raise ValueError("invalid trade ID or timestamp")
             except (KeyError, TypeError, ValueError, OverflowError):
                 return unavailable("missing or invalid trade ID/timestamp")
@@ -2142,6 +2171,9 @@ def fetch_all_data(symbol: str):
         try:
             fetched_candles = fetch_okx_candles(symbol, tf)
 
+            if not isinstance(fetched_candles, list):
+                raise ValueError("Candle endpoint did not return a list")
+
             if tf == "1d":
                 current_day_candle = next(
                     (
@@ -2163,64 +2195,133 @@ def fetch_all_data(symbol: str):
                     f"  {tf}: {len(candles)} کندل | از {candles[0]['time']} تا {candles[-1]['time']}"
                 )
             else:
-                log(f"  {tf}: خالی")
+                log(f"⚠️ CRITICAL data source returned no usable candles: {tf}; marked UNAVAILABLE.")
         except Exception as e:
-            timeframe_data[tf] = {"candles": [], "error": str(e)}
-            log(f"  {tf} خطا: {e}")
+            timeframe_data[tf] = {"candles": []}
+            log(
+                f"⚠️ CRITICAL candle source failed: {tf}; "
+                f"marked UNAVAILABLE: {type(e).__name__}: {e}"
+            )
 
     log(f"📡 [2/8] مشخصات قرارداد و تریدها...")
 
-    contract_spec = fetch_okx_contract_spec(symbol)
+    contract_spec = collect_endpoint(
+        "contract specification (trade/orderbook prerequisite)",
+        fetch_okx_contract_spec,
+        symbol,
+        critical=True,
+    )
 
     if contract_spec:
-        all_trades, whale_trades, trades_available = fetch_okx_trades(
-            symbol, 50000, contract_spec
+        trade_result = collect_endpoint(
+            "main trade history (CVD/Whale/Delta)",
+            fetch_okx_trades,
+            symbol,
+            50000,
+            contract_spec,
+            default=([], [], False),
+            critical=True,
         )
+        all_trades, whale_trades, trades_available = trade_result
     else:
         all_trades, whale_trades = [], []
         trades_available = False
-        log("⚠️ Contract spec unavailable; trade-derived data unavailable.")
+        log("⚠️ CRITICAL dependent data unavailable: trade-derived fields require a valid contract specification.")
 
     log(
         f"  کل: {len(all_trades)} | وال: {len(whale_trades)}"
         f" | Trade Data: {'OK' if trades_available else 'UNAVAILABLE'}"
     )
 
-    log(f"  کل: {len(all_trades)} | وال: {len(whale_trades)}")
-
     log(f"📡 [3/8] عمق بازار...")
-    orderbook = fetch_okx_orderbook(symbol, contract_spec)
+    orderbook = collect_endpoint(
+        "order book snapshot/depth",
+        fetch_okx_orderbook,
+        symbol,
+        contract_spec,
+        critical=True,
+    )
 
     log(f"📡 [4/8] Open Interest...")
-    # قیمت mark برای premium_index لازم است
-    mark_price = fetch_okx_mark_price(symbol)
-    oi_hist_5m = fetch_okx_open_interest_hist(
-    symbol, "5m", OI_5M_LIMIT
+    mark_price = collect_endpoint(
+        "mark price", fetch_okx_mark_price, symbol, critical=False
     )
-    oi_current = fetch_okx_open_interest_current(
-        symbol, oi_hist_5m
+    oi_hist_5m = collect_endpoint(
+        "OI 5m history",
+        fetch_okx_open_interest_hist,
+        symbol,
+        "5m",
+        OI_5M_LIMIT,
+        default=[],
     )
-    oi_hist_1h = fetch_okx_open_interest_hist(
-        symbol, "1h", OI_1H_LIMIT
+    oi_current = collect_endpoint(
+        "OI current",
+        fetch_okx_open_interest_current,
+        symbol,
+        oi_hist_5m,
+        critical=True,
     )
-    oi_hist_1d = fetch_okx_open_interest_hist(
-        symbol, "1d", OI_1D_LIMIT
+    oi_hist_1h = collect_endpoint(
+        "OI 1h history",
+        fetch_okx_open_interest_hist,
+        symbol,
+        "1h",
+        OI_1H_LIMIT,
+        default=[],
+    )
+    oi_hist_1d = collect_endpoint(
+        "OI 1d history",
+        fetch_okx_open_interest_hist,
+        symbol,
+        "1d",
+        OI_1D_LIMIT,
+        default=[],
     )
 
     log(f"📡 [5/8] Funding / L-S / Taker...")
-    funding_hist = fetch_okx_funding_history(symbol, FUNDING_LIMIT)
-    funding_cur = fetch_okx_funding_current(symbol)
-    global_ls_1h = fetch_okx_global_ls(symbol, "1h", 60)
-    global_ls_15m = fetch_okx_global_ls(symbol, "15m", 30)
-    top_ls_1h = fetch_okx_top_trader_ls(symbol, "1h", 60)
-    top_ls_15m = fetch_okx_top_trader_ls(symbol, "15m", 30)
-    tk_1h = fetch_okx_taker_volume(symbol, "1h", 60)
-    tk_15m = fetch_okx_taker_volume(symbol, "15m", 30)
+    funding_hist = collect_endpoint(
+        "funding history",
+        fetch_okx_funding_history,
+        symbol,
+        FUNDING_LIMIT,
+        default=[],
+    )
+    funding_cur = collect_endpoint(
+        "current funding", fetch_okx_funding_current, symbol
+    )
+    global_ls_1h = collect_endpoint(
+        "global long/short 1h", fetch_okx_global_ls, symbol, "1h", 60, default=[]
+    )
+    global_ls_15m = collect_endpoint(
+        "global long/short 15m", fetch_okx_global_ls, symbol, "15m", 30, default=[]
+    )
+    top_ls_1h = collect_endpoint(
+        "top-trader long/short 1h",
+        fetch_okx_top_trader_ls,
+        symbol,
+        "1h",
+        60,
+        default=[],
+    )
+    top_ls_15m = collect_endpoint(
+        "top-trader long/short 15m",
+        fetch_okx_top_trader_ls,
+        symbol,
+        "15m",
+        30,
+        default=[],
+    )
+    tk_1h = collect_endpoint(
+        "taker volume 1h", fetch_okx_taker_volume, symbol, "1h", 60, default=[]
+    )
+    tk_15m = collect_endpoint(
+        "taker volume 15m", fetch_okx_taker_volume, symbol, "15m", 30, default=[]
+    )
 
     log(f"📡 [6/8] Ticker / Mark / Index...")
-    ticker24h = fetch_okx_ticker(symbol)
+    ticker24h = collect_endpoint("24h ticker", fetch_okx_ticker, symbol)
     ticker_24h_data = build_ticker_24h(ticker24h)
-    index_price = fetch_okx_index_price(symbol)
+    index_price = collect_endpoint("index price", fetch_okx_index_price, symbol)
 
     log(f"🧮 [7/8] محاسبات: CVD / Delta / Depth / VP / Cascade...")
     if trades_available:
@@ -2272,13 +2373,17 @@ def fetch_all_data(symbol: str):
     vp5m = compute_vp(timeframe_data["5m"]["candles"])
     vp15m = compute_vp(timeframe_data["15m"]["candles"])
     large_trade_clusters = (
-    detect_large_trade_clusters(all_trades)
-    if trades_available else None
+        detect_large_trade_clusters(all_trades)
+        if trades_available else None
     )
 
     log(f"🔄 [8/8] USDT.D...")
-    dom_data = fetch_dominance(
-        "CRYPTOCAP:USDT.D", DOMINANCE_TIMEFRAMES, DOMINANCE_LIMIT
+    dom_data = collect_endpoint(
+        "USDT.D dominance", 
+        fetch_dominance,
+        "CRYPTOCAP:USDT.D",
+        DOMINANCE_TIMEFRAMES,
+        DOMINANCE_LIMIT,
     )
     dominance = {
         "CRYPTOCAP:USDT.D": (
@@ -2288,12 +2393,17 @@ def fetch_all_data(symbol: str):
         )
     }
 
-
     # Refresh high-frequency order-flow data using latest trades.
     if contract_spec:
-        recent_trades, _, recent_trades_available = fetch_okx_trades(
-            symbol, 100, contract_spec
+        recent_trade_result = collect_endpoint(
+            "recent 100-trade sample (cvd_10s/buy_sell_1m)",
+            fetch_okx_trades,
+            symbol,
+            100,
+            contract_spec,
+            default=([], [], False),
         )
+        recent_trades, _, recent_trades_available = recent_trade_result
     else:
         recent_trades = []
         recent_trades_available = False
@@ -2357,7 +2467,6 @@ def fetch_all_data(symbol: str):
         if trades_available and all_trades
         else None
     )
-
 
     output = {
         "metadata": {
