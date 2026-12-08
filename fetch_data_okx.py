@@ -1313,8 +1313,13 @@ def fetch_okx_funding_current(symbol: str):
     return None
 
 # ======================== Long/Short (Global + Top Trader جدا) ========================
-def _parse_ls_data(raw_data, period):
+def _parse_ls_data(raw_data, period, request_started_ms=None):
     if not isinstance(raw_data, list):
+        return []
+
+    source_period = "5m" if period == "15m" else period
+    source_interval_ms = CANDLE_INTERVAL_MS.get(source_period)
+    if source_interval_ms is None:
         return []
 
     records = {}
@@ -1331,6 +1336,10 @@ def _parse_ls_data(raw_data, period):
                 ts_ms <= 0
                 or not math.isfinite(ratio)
                 or ratio < 0
+                or (
+                    request_started_ms is not None
+                    and ts_ms + source_interval_ms > request_started_ms
+                )
             ):
                 continue
 
@@ -1388,10 +1397,11 @@ def fetch_okx_global_ls(symbol: str, period: str, limit: int):
     period_map = {"5m": "5m", "15m": "5m", "1h": "1H"}
     p = period_map[period]
     url = f"{OKX_BASE}/api/v5/rubik/stat/contracts/long-short-account-ratio?ccy={base}&period={p}"
+    request_started_ms = int(time.time() * 1000)
     data = safe_fetch(url)
     if not data or data.get("code") != "0" or not data.get("data"):
         return []
-    res = _parse_ls_data(data["data"], period)
+    res = _parse_ls_data(data["data"], period, request_started_ms)
     return res[-limit:] if limit else res
 
 
@@ -1403,10 +1413,11 @@ def fetch_okx_top_trader_ls(symbol: str, period: str, limit: int):
         f"{OKX_BASE}/api/v5/rubik/stat/contracts/"
         f"long-short-account-ratio-contract-top-trader?instId={okx_symbol}&period={p}"
     )
+    request_started_ms = int(time.time() * 1000)
     data = safe_fetch(url)
     if not data or data.get("code") != "0" or not data.get("data"):
         return []
-    res = _parse_ls_data(data["data"], period)
+    res = _parse_ls_data(data["data"], period, request_started_ms)
     return res[-limit:] if limit else res
 
 
@@ -1425,6 +1436,12 @@ def fetch_okx_taker_volume(symbol: str, period: str, limit: int):
         f"?ccy={base}&instType=CONTRACTS&period={p}"
     )
 
+    source_period = "5m" if period == "15m" else period
+    source_interval_ms = CANDLE_INTERVAL_MS.get(source_period)
+    if source_interval_ms is None:
+        return []
+
+    request_started_ms = int(time.time() * 1000)
     data = safe_fetch(url)
 
     if not isinstance(data, dict) or data.get("code") != "0":
@@ -1466,6 +1483,7 @@ def fetch_okx_taker_volume(symbol: str, period: str, limit: int):
 
             if (
                 ts <= 0
+                or ts + source_interval_ms > request_started_ms
                 or not math.isfinite(buy)
                 or not math.isfinite(sell)
                 or buy < 0
@@ -1783,7 +1801,7 @@ def compute_cvd(trades, cvd_10s=None):
     return result
 
 
-def aggregate_cvd_10s(trades, window_ms=10000):
+def aggregate_cvd_10s(trades, window_ms=10000, closed_before_ms=None):
     if not trades:
         return []
     buckets = {}
@@ -1804,6 +1822,8 @@ def aggregate_cvd_10s(trades, window_ms=10000):
 
     out = []
     for bs in sorted(buckets.keys()):
+        if closed_before_ms is not None and bs + window_ms > closed_before_ms:
+            continue
         b = buckets[bs]
         out.append(
             {
@@ -1816,7 +1836,7 @@ def aggregate_cvd_10s(trades, window_ms=10000):
             }
         )
     return out
-def aggregate_buy_sell_1m(trades, window_ms=60000):
+def aggregate_buy_sell_1m(trades, window_ms=60000, closed_before_ms=None):
     if not trades:
         return []
     buckets = {}
@@ -1832,6 +1852,8 @@ def aggregate_buy_sell_1m(trades, window_ms=60000):
         buckets[bs]["count"] += 1
     out = []
     for bs in sorted(buckets.keys()):
+        if closed_before_ms is not None and bs + window_ms > closed_before_ms:
+            continue
         b = buckets[bs]
         out.append(
             {
@@ -2556,6 +2578,8 @@ def fetch_all_data(symbol: str):
     }
 
     # Refresh high-frequency order-flow data using latest trades.
+    # Bucket completeness is anchored to request start, not final metadata time.
+    recent_trades_request_started_ms = int(time.time() * 1000)
     if contract_spec:
         recent_trade_result = collect_endpoint(
             "recent 100-trade sample (cvd_10s/buy_sell_1m)",
@@ -2571,8 +2595,14 @@ def fetch_all_data(symbol: str):
         recent_trades_available = False
 
     if recent_trades_available:
-        cvd10s = aggregate_cvd_10s(recent_trades)
-        bs1m = aggregate_buy_sell_1m(recent_trades)
+        cvd10s = aggregate_cvd_10s(
+            recent_trades,
+            closed_before_ms=recent_trades_request_started_ms,
+        )
+        bs1m = aggregate_buy_sell_1m(
+            recent_trades,
+            closed_before_ms=recent_trades_request_started_ms,
+        )
     else:
         cvd10s = None
         bs1m = None
