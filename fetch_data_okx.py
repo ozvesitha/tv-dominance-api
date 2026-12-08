@@ -1137,12 +1137,16 @@ def fetch_okx_open_interest_current(symbol: str, history_5m=None):
 
 def fetch_okx_open_interest_hist(symbol: str, period: str, limit: int):
     """
-    OI history from OKX rubik endpoint.
-    oi is USD-denominated.
-    Returns valid, unique records in ascending time order.
+    Return only fully closed, valid OKX Rubik OI intervals in ascending order.
+    Row timestamps are interval-open times; oi is USD-denominated.
     """
     base = symbol.replace("USDT", "")
     period_map = {"5m": "5m", "1h": "1H", "1d": "1D"}
+    interval_ms_map = {
+        "5m": CANDLE_INTERVAL_MS["5m"],
+        "1h": CANDLE_INTERVAL_MS["1h"],
+        "1d": CANDLE_INTERVAL_MS["1d"],
+    }
 
     if period not in period_map or not isinstance(limit, int) or limit <= 0:
         return []
@@ -1153,6 +1157,9 @@ def fetch_okx_open_interest_hist(symbol: str, period: str, limit: int):
         f"open-interest-volume?ccy={base}&period={p}"
     )
 
+    # Use request-start time: a period that closes while the request is
+    # in flight was not yet closed when this history snapshot was requested.
+    request_started_ms = int(time.time() * 1000)
     data = safe_fetch(url)
 
     if not isinstance(data, dict) or data.get("code") != "0":
@@ -1163,6 +1170,7 @@ def fetch_okx_open_interest_hist(symbol: str, period: str, limit: int):
     if not isinstance(raw, list):
         return []
 
+    interval_ms = interval_ms_map[period]
     records = {}
 
     for row in raw:
@@ -1170,11 +1178,12 @@ def fetch_okx_open_interest_hist(symbol: str, period: str, limit: int):
             continue
 
         try:
-            ts_ms = int(row[0])
+            ts_ms = _parse_okx_timestamp_ms(row[0])
             oi_usd = float(row[1])
 
             if (
-                ts_ms <= 0
+                not _is_candle_timestamp_aligned(ts_ms, period)
+                or ts_ms + interval_ms > request_started_ms
                 or not math.isfinite(oi_usd)
                 or oi_usd < 0
             ):
