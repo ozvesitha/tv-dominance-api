@@ -39,6 +39,11 @@ CANDLE_INTERVAL_MS = {
     "1d": 86_400_000,
 }
 DOMINANCE_LIMIT = 100
+DOMINANCE_INTERVAL_MS = {"1h": 3_600_000, "4h": 14_400_000}
+# Diagnostic captures showed the proxy HTTP Date about 96s behind the
+# collector clock. Keep a 120s close guard so clock skew cannot admit a
+# candle that may still be forming near an interval boundary.
+DOMINANCE_CLOSE_GUARD_MS = 120_000
 ORDERBOOK_LIMIT = 400
 OI_5M_LIMIT = 72
 OI_1H_LIMIT = 72
@@ -1071,29 +1076,32 @@ def fetch_okx_orderbook(symbol: str, contract_spec=None):
 def fetch_okx_open_interest_current(symbol: str, history_5m=None):
     now_ms = int(time.time() * 1000)
 
-    # Prefer the latest closed and fresh 5m Rubik record.
+    # Prefer the newest closed and fresh 5m Rubik record. The newest row
+    # may still be forming, so walk backward until a valid closed row is found.
     if isinstance(history_5m, list) and history_5m:
-        latest = history_5m[-1]
+        for candidate in reversed(history_5m):
+            try:
+                if not isinstance(candidate, dict):
+                    continue
 
-        try:
-            oi_usd = float(latest["oi_usd"])
-            oi_time = latest["time"]
-            close_ms = parse_iso(oi_time) + 300_000
-            age_ms = now_ms - close_ms
+                oi_usd = float(candidate["oi_usd"])
+                oi_time = candidate["time"]
+                close_ms = parse_iso(oi_time) + 300_000
+                age_ms = now_ms - close_ms
 
-            if (
-                math.isfinite(oi_usd)
-                and oi_usd >= 0
-                and 0 <= age_ms <= 300_000
-            ):
-                return {
-                    "oi_usd": oi_usd,
-                    "time": oi_time,
-                    "src": "r",
-                }
+                if (
+                    math.isfinite(oi_usd)
+                    and oi_usd >= 0
+                    and 0 <= age_ms <= 300_000
+                ):
+                    return {
+                        "oi_usd": oi_usd,
+                        "time": oi_time,
+                        "src": "r",
+                    }
 
-        except (KeyError, TypeError, ValueError, OverflowError):
-            pass
+            except (KeyError, TypeError, ValueError, OverflowError, OSError):
+                continue
 
     # Fallback: instrument-specific public OI snapshot.
     okx_symbol = to_okx_symbol(symbol)
@@ -1247,17 +1255,22 @@ def fetch_okx_funding_current(symbol: str):
     okx_symbol = to_okx_symbol(symbol)
     url = f"{OKX_BASE}/api/v5/public/funding-rate?instId={okx_symbol}"
     data = safe_fetch(url)
+    response_received_at = datetime.now(timezone.utc)
 
-    if not data or data.get("code") != "0" or not data.get("data"):
+    if not isinstance(data, dict) or data.get("code") != "0":
         return None
 
-    d = data["data"][0]
+    rows = data.get("data")
+    if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
+        return None
+
+    d = rows[0]
     result = {}
 
     try:
         raw_rate = float(d["fundingRate"])
-        prev_ms = int(d["prevFundingTime"])
-        next_ms = int(d["nextFundingTime"])
+        prev_ms = _parse_okx_timestamp_ms(d["prevFundingTime"])
+        next_ms = _parse_okx_timestamp_ms(d["nextFundingTime"])
 
         interval_ms = next_ms - prev_ms
 
@@ -1274,15 +1287,21 @@ def fetch_okx_funding_current(symbol: str):
         pass
 
     try:
-        next_ms = int(d["nextFundingTime"])
+        next_ms = _parse_okx_timestamp_ms(d["nextFundingTime"])
+        result["next_funding_time"] = to_iso(next_ms)
 
-        if next_ms > 0:
-            result["next_funding_time"] = to_iso(next_ms)
-
-    except (KeyError, TypeError, ValueError, OverflowError):
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
         pass
 
-    return result if result else None
+    # This is the local collector's response-receipt time, NOT an OKX
+    # funding-period timestamp or an exchange-generated snapshot timestamp.
+    if result:
+        result["observed_at"] = response_received_at.isoformat(
+            timespec="milliseconds"
+        ).replace("+00:00", "Z")
+        return result
+
+    return None
 
 # ======================== Long/Short (Global + Top Trader جدا) ========================
 def _parse_ls_data(raw_data, period):
@@ -1489,12 +1508,21 @@ def fetch_okx_ticker(symbol: str):
 
 
 def build_ticker_24h(ticker):
-    """Return validated compact ticker fields; percentage change stays numeric."""
+    """Return validated compact ticker fields with the source snapshot time."""
     if not isinstance(ticker, dict):
         return None
 
     result = {}
     values = {}
+
+    # OKX market ticker `ts` is the source observation/generation timestamp.
+    # Preserve it in UTC so downstream analysis can assess freshness against
+    # metadata.timestamp instead of assuming every endpoint was simultaneous.
+    try:
+        ticker_ts_ms = _parse_okx_timestamp_ms(ticker.get("ts"))
+        result["snapshot_time"] = to_iso(ticker_ts_ms)
+    except (TypeError, ValueError, OverflowError, OSError):
+        pass
 
     for output_key, source_key in (
         ("last", "last"),
@@ -1547,7 +1575,128 @@ def fetch_okx_index_price(symbol: str):
     )
 
 
+def build_premium_index(mark_price, index_price):
+    """Keep valid mark/index prices and their independent source timestamps."""
+    if not isinstance(mark_price, dict):
+        return None
+
+    try:
+        mark_value = float(mark_price.get("markPx"))
+        if not math.isfinite(mark_value) or mark_value <= 0:
+            return None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+    premium = {"mark_price": mark_value}
+
+    # Preserve the endpoint-provided observation timestamp when valid.
+    # Missing/invalid timestamps stay omitted; never substitute collection time.
+    try:
+        mark_ts_ms = _parse_okx_timestamp_ms(mark_price.get("ts"))
+        premium["mark_snapshot_time"] = to_iso(mark_ts_ms)
+    except (TypeError, ValueError, OverflowError, OSError):
+        pass
+
+    if isinstance(index_price, dict):
+        try:
+            index_value = float(index_price.get("idxPx"))
+            if math.isfinite(index_value) and index_value > 0:
+                premium["index_price"] = index_value
+
+                try:
+                    index_ts_ms = _parse_okx_timestamp_ms(index_price.get("ts"))
+                    premium["index_snapshot_time"] = to_iso(index_ts_ms)
+                except (TypeError, ValueError, OverflowError, OSError):
+                    pass
+        except (TypeError, ValueError, OverflowError):
+            pass
+
+    return premium
+
+
 # ======================== Dominance ========================
+
+def _filter_closed_dominance_candles(payload, request_started_ms: int):
+    """Keep only valid UTC 1h/4h candles closed before the request cutoff.
+
+    The dominance proxy uses candle OPEN timestamps. This was verified by
+    repeated raw captures: the 14:00 1h and 12:00 4h bars changed while those
+    intervals were still in progress. The close guard is intentionally
+    conservative to account for the ~96s HTTP Date/collector-clock offset
+    observed in those captures.
+    """
+    if not isinstance(payload, dict):
+        return payload
+
+    series = payload.get("data")
+    if not isinstance(series, dict):
+        return payload
+
+    for timeframe, interval_ms in DOMINANCE_INTERVAL_MS.items():
+        timeframe_data = series.get(timeframe)
+        if not isinstance(timeframe_data, dict):
+            continue
+
+        candles = timeframe_data.get("candles")
+        if not isinstance(candles, list):
+            continue
+
+        closed_candles = []
+        previous_ts_ms = None
+        invalid_series = False
+
+        for candle in candles:
+            if not isinstance(candle, dict):
+                invalid_series = True
+                break
+
+            raw_time = candle.get("time")
+            if not isinstance(raw_time, str) or not raw_time.strip():
+                invalid_series = True
+                break
+
+            try:
+                candle_dt = datetime.fromisoformat(
+                    raw_time.strip().replace("Z", "+00:00")
+                )
+                if candle_dt.tzinfo is None:
+                    raise ValueError("Dominance timestamp has no timezone")
+                candle_ts_ms = int(candle_dt.timestamp() * 1000)
+                close = float(candle["close"])
+            except (KeyError, TypeError, ValueError, OverflowError, OSError):
+                invalid_series = True
+                break
+
+            if (
+                candle_ts_ms <= 0
+                or candle_ts_ms % interval_ms != 0
+                or not math.isfinite(close)
+                or close <= 0
+            ):
+                invalid_series = True
+                break
+
+            if previous_ts_ms is not None and candle_ts_ms <= previous_ts_ms:
+                invalid_series = True
+                break
+            previous_ts_ms = candle_ts_ms
+
+            candle_close_ms = candle_ts_ms + interval_ms
+            if candle_close_ms + DOMINANCE_CLOSE_GUARD_MS < request_started_ms:
+                closed_candles.append(candle)
+
+        if invalid_series:
+            timeframe_data["candles"] = []
+            log(
+                f"⚠️ USDT.D {timeframe} history marked UNAVAILABLE: "
+                "invalid timestamp, close, alignment, or chronology."
+            )
+        else:
+            timeframe_data["candles"] = closed_candles
+            timeframe_data["count"] = len(closed_candles)
+
+    return payload
+
 
 def fetch_dominance(symbol: str, timeframes: list, limit: int):
     url = (
@@ -1555,12 +1704,15 @@ def fetch_dominance(symbol: str, timeframes: list, limit: int):
         f"&timeframes={','.join(timeframes)}&limit={limit}"
     )
 
+    # Use request-start time, not the later final-JSON timestamp. This avoids
+    # admitting a bar that was still forming when its source was requested.
+    request_started_ms = int(time.time() * 1000)
     data = safe_fetch(url, timeout=DOMINANCE_TIMEOUT)
 
-    if not isinstance(data, dict) or "data" not in data:
+    if not isinstance(data, dict) or not isinstance(data.get("data"), dict):
         return None
 
-    return data
+    return _filter_closed_dominance_candles(data, request_started_ms)
 
 # ======================== محاسبات ========================
 def compute_cvd(trades, cvd_10s=None):
@@ -2422,27 +2574,7 @@ def fetch_all_data(symbol: str):
         else None
     )
 
-    premium = None
-
-    if isinstance(mark_price, dict):
-        try:
-            mark_value = float(mark_price.get("markPx"))
-
-            if math.isfinite(mark_value) and mark_value > 0:
-                premium = {"mark_price": mark_value}
-
-                if isinstance(index_price, dict):
-                    try:
-                        index_value = float(index_price.get("idxPx"))
-
-                        if math.isfinite(index_value) and index_value > 0:
-                            premium["index_price"] = index_value
-
-                    except (TypeError, ValueError, OverflowError):
-                        pass
-
-        except (TypeError, ValueError, OverflowError):
-            premium = None
+    premium = build_premium_index(mark_price, index_price)
 
     funding_data = {}
 
@@ -2456,9 +2588,21 @@ def fetch_all_data(symbol: str):
         except (TypeError, ValueError, OverflowError):
             pass
 
+        observed_at = funding_cur.get("observed_at")
+        if isinstance(observed_at, str) and observed_at.strip():
+            try:
+                parse_iso(observed_at)
+                funding_data["observed_at"] = observed_at
+            except (TypeError, ValueError, OverflowError, OSError):
+                pass
+
         next_time = funding_cur.get("next_funding_time")
-        if next_time:
-            funding_data["next_funding_time"] = next_time
+        if isinstance(next_time, str) and next_time.strip():
+            try:
+                parse_iso(next_time)
+                funding_data["next_funding_time"] = next_time
+            except (TypeError, ValueError, OverflowError, OSError):
+                pass
 
     if funding_hist:
         funding_data["history"] = funding_hist
